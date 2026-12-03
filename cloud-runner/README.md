@@ -59,8 +59,11 @@ go build -o cloud-runner .
 | `--test-id` | — | _(run all)_ | Run only a single test case by ID (e.g. `getresources-cloudtrail-resolves-s3-bucket`) |
 | `--tf-version` | — | `1.15.0-policy20261106` | Terraform version for workspaces (auto-falls back if unavailable) |
 | `--no-cleanup` | — | `false` | Keep workspaces and policy sets after the run |
-| `--parallel` | — | `5` | Max number of test cases to run concurrently |
+| `--parallel` | — | `5` | Max concurrent HCP runs (test + destroy runs share these slots) |
+| `--prep-parallel` | — | `20` | Max concurrent test lifecycles; workspace/policy-set/upload/cleanup overlap with runs without holding a run slot |
 | `--timeout` | — | `20` | Per-run timeout in minutes |
+| `--aws-varset` | — | `aws-creds` | Variable set holding AWS creds for runs |
+| `--sync-aws-creds` | — | `false` | Opt-in: push `AWS_*` env creds into `--aws-varset` |
 
 ---
 
@@ -154,6 +157,40 @@ Exit code is `0` if all tests pass, `1` if any test fails or errors.
 ---
 
 ## AWS credentials
+
+**Default: manual.** Credentials live only in HCP Terraform; update the `aws-creds` variable
+set by hand (see below). The runner never needs AWS credentials, because destroys run in HCP.
+
+**Optional sync (`--sync-aws-creds`).** When running somewhere that has credentials, export them and
+cloud-runner writes them into the `aws-creds` variable set as sensitive env vars before any
+run starts (also before `--purge`):
+
+```bash
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_SESSION_TOKEN=...
+./cloud-runner --cloud --sync-aws-creds
+```
+
+It aborts before touching HCP when only one of key/secret is set, an `ASIA...` key has no
+session token, or `AWS_CREDENTIAL_EXPIRATION` is past or less than 30 min away. If the `aws`
+CLI is installed, the creds are checked with `aws sts get-caller-identity` first. With the flag
+set but no `AWS_*` env vars, it aborts. If you export long-lived
+keys, any stale `AWS_SESSION_TOKEN` in the varset is deleted.
+
+## Cleanup guarantees
+
+Every test, whether it passed, failed, errored, timed out, panicked or was interrupted, goes
+through the same teardown: detach the policy set → cancel/discard any active run → destroy
+until the workspace state has zero managed resources (up to 3 attempts; no retry on
+expired-credential errors) → HCP *safe delete* of the workspace. A workspace whose state still
+holds resources is **never** deleted. It is kept, so the AWS resources stay tracked, and listed
+under `LEAKED RESOURCES`, and the run exits 1. A final sweep retries anything still named after
+this suite's tests.
+
+Ctrl-C once: no new tests start and in-flight tests tear down. Ctrl-C twice: immediate exit
+(may leak; run `--purge`). `--no-cleanup` keeps everything, including AWS resources, until
+`--purge`.
+
+### Variable set details
 
 Test cases that provision AWS resources require valid credentials. These are supplied via a
 **variable set** named `aws-creds` scoped to the `regression-testing` project in HCP Terraform.

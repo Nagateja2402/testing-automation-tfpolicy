@@ -4,6 +4,7 @@
 package runner
 
 import (
+	"context"
 	"regexp"
 	"strconv"
 	"strings"
@@ -41,6 +42,9 @@ type TestResult struct {
 	Duration   time.Duration
 	CleanupOK  bool
 	FatalErr   error
+	// Leaks lists HCP/AWS resources this test created that could not be
+	// removed. Non-empty Leaks fail the suite even when expectations matched.
+	Leaks []string
 }
 
 // Overall returns PASS only when every non-skipped phase matched expectations.
@@ -64,6 +68,9 @@ type Runner struct {
 	projectID  string
 	resultsDir string
 	local      *localrun.Runner
+	// runSlots caps concurrent HCP runs (test + destroy runs share it). All
+	// other lifecycle steps run outside the slot so they never idle a run slot.
+	runSlots chan struct{}
 }
 
 // New creates a Runner. resultsDir is where per-test log files are written.
@@ -78,7 +85,34 @@ func newRunner(client cloudClient, cfg *config.Config, projectID string, results
 		projectID:  projectID,
 		resultsDir: resultsDir,
 		local:      localrun.New(cfg, resultsDir),
+		runSlots:   make(chan struct{}, max(cfg.Parallel, 1)),
 	}
+}
+
+// withRunSlot runs fn while holding one HCP run slot. It gives up waiting for
+// a slot when ctx is canceled (e.g. Ctrl-C) so no new run is started.
+func (r *Runner) withRunSlot(ctx context.Context, fn func() error) error {
+	select {
+	case r.runSlots <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-r.runSlots }()
+	return fn()
+}
+
+// teardownTimeout bounds cleanup for one workspace: up to DestroyAttempts
+// destroy runs (15m each) plus run cancellation.
+const teardownTimeout = 60 * time.Minute
+
+// Teardown destroys everything the workspace manages and deletes it, sharing
+// the run-slot cap. It deliberately ignores the caller's (possibly canceled)
+// context: cleanup must finish even after an interrupt.
+func (r *Runner) Teardown(wsID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
+	defer cancel()
+	gate := func(fn func() error) error { return r.withRunSlot(ctx, fn) }
+	return hcptf.TeardownWorkspace(ctx, r.client, wsID, gate)
 }
 
 // policyStageCounts holds the aggregated result-count for one policy

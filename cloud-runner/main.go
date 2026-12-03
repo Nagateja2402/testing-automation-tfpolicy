@@ -2,14 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	tfe "github.com/hashicorp/go-tfe"
 
 	"cloud-runner/internal/config"
 	"cloud-runner/internal/hcptf"
@@ -30,7 +35,7 @@ Flags:
   --test-dir      Path to regression-testing/tests/ directory (default: ./tests)
   --index         Path to index.yml (default: <parent of test-dir>/index.yml)
   --test-id       Run only these test case ID(s) — single or comma-separated (default: run all)
-  --parallel      Max concurrent test cases (default: 5)
+  --parallel      Local: max concurrent test cases. Cloud: max concurrent HCP runs (default: 5)
   --version       Print cloud-runner version and exit
 
   Cloud mode only:
@@ -41,7 +46,14 @@ Flags:
   --tf-version    Terraform version for workspaces (default: 1.16.0-alpha20260626); falls back to latest available alpha if not present
   --no-cleanup    Keep workspaces and policy sets after run (also prints run-id per test) (default: cleanup)
   --timeout       Per-run timeout in minutes (default: 20)
-  --purge         Delete all regtest workspaces and policy sets then exit
+  --prep-parallel Max concurrent test lifecycles; workspace/policy-set/upload/cleanup
+                  overlap with runs, only the HCP run holds a --parallel slot (default: 20)
+  --purge         Destroy + delete all regtest workspaces and policy sets then exit
+  --aws-varset    Variable set holding AWS creds for runs (default: aws-creds)
+  --sync-aws-creds
+                  Opt-in: push AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY /
+                  AWS_SESSION_TOKEN from the environment into --aws-varset.
+                  Off by default: creds are normally maintained in HCP by hand.
   --vcs-repo      GitHub repo (owner/name) for VCS-backed policy sets (env: VCS_REPO)
                   default: Nagateja2402/testing-automation-tfpolicy
   --vcs-branch    Branch to ingest policies from (env: VCS_BRANCH, default: main)
@@ -98,6 +110,9 @@ func main() {
 	noCleanup := fs.Bool("no-cleanup", false, "Keep workspaces/policy sets after run")
 	purge := fs.Bool("purge", false, "Delete all regtest workspaces and policy sets then exit")
 	showVersion := fs.Bool("version", false, "Print cloud-runner version and exit")
+	fs.StringVar(&cfg.AWSVarset, "aws-varset", config.DefaultAWSVarset, "Variable set holding AWS creds")
+	fs.BoolVar(&cfg.SyncAWSCreds, "sync-aws-creds", false, "Opt-in: sync AWS_* env creds into --aws-varset")
+	fs.IntVar(&cfg.PrepParallel, "prep-parallel", config.DefaultPrepParallel, "Cloud: max concurrent test lifecycles")
 	fs.IntVar(&cfg.RunTimeoutMins, "timeout", config.DefaultRunTimeoutMins, "Per-run timeout (minutes)")
 
 	// Local-only
@@ -147,6 +162,12 @@ func main() {
 		client, err := hcptf.New(cfg)
 		if err != nil {
 			fatal("creating TFE client: %v", err)
+		}
+		// Destroy runs need valid AWS creds; refresh them first.
+		if cfg.SyncAWSCreds {
+			if err := syncAWSCreds(ctx, client, cfg.AWSVarset); err != nil {
+				fatal("%v", err)
+			}
 		}
 		runPurge(ctx, client, cfg)
 		return
@@ -337,7 +358,15 @@ func printLocalResults(results []*localrun.TestResult, resultsDir string) int {
 // ── Cloud mode ────────────────────────────────────────────────────────────────
 
 func runCloud(cfg *config.Config, idx *index.Index, _ bool) {
-	ctx := context.Background()
+	// First Ctrl-C/SIGTERM: stop starting tests, let in-flight ones tear down.
+	// Second: default handler, immediate exit (may leak; use --purge).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		stop()
+		fmt.Println("\n  [INTERRUPT] no new tests will start; tearing down in-flight tests (press Ctrl-C again to force quit — may leak resources)")
+	}()
 
 	client, err := hcptf.New(cfg)
 	if err != nil {
@@ -377,7 +406,14 @@ func runCloud(cfg *config.Config, idx *index.Index, _ bool) {
 	if err != nil {
 		fatal("looking up project: %v", err)
 	}
-	fmt.Printf("  Project ID : %s\n\n", projectID)
+	fmt.Printf("  Project ID : %s\n", projectID)
+
+	if cfg.SyncAWSCreds {
+		if err := syncAWSCreds(ctx, client, cfg.AWSVarset); err != nil {
+			fatal("%v", err)
+		}
+	}
+	fmt.Println()
 
 	// Results directory for L1 (tfpolicy) logs — same layout as local mode.
 	resultsDir := filepath.Join(filepath.Dir(cfg.TestDir), "results")
@@ -385,13 +421,25 @@ func runCloud(cfg *config.Config, idx *index.Index, _ bool) {
 		fatal("creating results dir: %v", err)
 	}
 
+	durationsPath := filepath.Join(resultsDir, durationsFile)
+	prev := loadDurations(durationsPath)
+	orderLongestFirst(cases, prev)
+
 	r := runner.New(client, cfg, projectID, resultsDir)
-	results := runCloudParallel(ctx, r, cases, cfg.Parallel, !cfg.Cleanup)
+	results := runCloudParallel(ctx, r, cases, max(cfg.PrepParallel, cfg.Parallel), !cfg.Cleanup)
+	saveDurations(durationsPath, prev, results)
+
+	// Safety net: anything named after this suite's tests that still exists
+	// (crashed goroutine, failed cleanup) gets one more teardown attempt.
+	var leaks []string
+	if cfg.Cleanup {
+		leaks = sweepLeftovers(client, cases)
+	}
 
 	sort.Slice(results, func(i, j int) bool { return results[i].TestID < results[j].TestID })
 
 	printCloudResults(results, cfg.Host, cfg.Org)
-	exitCode := printCloudSummary(results)
+	exitCode := printCloudSummary(results, len(cases), leaks, cfg.Cleanup)
 	os.Exit(exitCode)
 }
 
@@ -401,22 +449,40 @@ func runCloudParallel(ctx context.Context, r *runner.Runner, cases []testcase.Te
 	var wg sync.WaitGroup
 	results := make([]*runner.TestResult, 0, len(cases))
 
+launch:
 	for _, tc := range cases {
 		tc := tc
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break launch // interrupted: do not start remaining tests
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			fmt.Printf("  [START] %s\n", tc.ID)
-			res := r.Run(ctx, tc)
+			var res *runner.TestResult
+			func() {
+				// Run's own deferred teardown executes during the panic unwind,
+				// before this recover; the panic is reported as a test error.
+				defer func() {
+					if p := recover(); p != nil {
+						res = &runner.TestResult{TestID: tc.ID, FatalErr: fmt.Errorf("panic: %v", p)}
+					}
+				}()
+				fmt.Printf("  [START] %s\n", tc.ID)
+				res = r.Run(ctx, tc)
+			}()
 			if showRunID && res.RunID != "" {
 				fmt.Printf("  [DONE]  %s → %s (%.1fs) [run-id: %s]\n",
 					tc.ID, res.Overall(), res.Duration.Seconds(), res.RunID)
 			} else {
 				fmt.Printf("  [DONE]  %s → %s (%.1fs)\n",
 					tc.ID, res.Overall(), res.Duration.Seconds())
+			}
+			for _, l := range res.Leaks {
+				fmt.Printf("  [LEAK]  %s: %s\n", tc.ID, l)
 			}
 
 			mu.Lock()
@@ -426,6 +492,39 @@ func runCloudParallel(ctx context.Context, r *runner.Runner, cases []testcase.Te
 	}
 	wg.Wait()
 	return results
+}
+
+// sweepLeftovers tears down any workspace/policy set still named after one of
+// this suite's tests and returns what could not be removed. Uses a fresh
+// context so it also runs after an interrupt.
+func sweepLeftovers(client *hcptf.Client, cases []testcase.TestCase) []string {
+	ctx := context.Background()
+	var leaks []string
+	for _, tc := range cases {
+		psName := config.PolicySetPrefix + tc.ID
+		wsName := config.WorkspacePrefix + tc.ID
+		if psID, err := client.FindPolicySetByName(ctx, psName); err != nil {
+			leaks = append(leaks, fmt.Sprintf("policy set %s: lookup failed: %v", psName, err))
+		} else if psID != "" {
+			fmt.Printf("  [SWEEP] policy set %s\n", psName)
+			if err := client.DeletePolicySet(ctx, psID); err != nil {
+				leaks = append(leaks, fmt.Sprintf("policy set %s (%s): %v", psName, psID, err))
+			}
+		}
+		wsID, err := client.FindWorkspaceByName(ctx, wsName)
+		if errors.Is(err, tfe.ErrResourceNotFound) {
+			continue
+		}
+		if err != nil {
+			leaks = append(leaks, fmt.Sprintf("workspace %s: lookup failed: %v", wsName, err))
+			continue
+		}
+		fmt.Printf("  [SWEEP] workspace %s\n", wsName)
+		if err := hcptf.TeardownWorkspace(ctx, client, wsID, hcptf.DirectGate); err != nil {
+			leaks = append(leaks, fmt.Sprintf("workspace %s (%s): %v", wsName, wsID, err))
+		}
+	}
+	return leaks
 }
 
 func printCloudHeader(cfg *config.Config, count int) {
@@ -438,7 +537,8 @@ func printCloudHeader(cfg *config.Config, count int) {
 	fmt.Printf("  TF version : %s\n", cfg.TFVersion)
 	fmt.Printf("  tfpolicy   : %s  (L1 runs locally)\n", cfg.TFPolicyBin)
 	fmt.Printf("  Cleanup    : %v\n", cfg.Cleanup)
-	fmt.Printf("  Parallel   : %d\n", cfg.Parallel)
+	fmt.Printf("  Run slots  : %d\n", cfg.Parallel)
+	fmt.Printf("  Prep pool  : %d\n", max(cfg.PrepParallel, cfg.Parallel))
 	fmt.Printf("  Timeout    : %dm\n", cfg.RunTimeoutMins)
 	fmt.Printf("  Test cases : %d\n", count)
 	fmt.Println("══════════════════════════════════════════════════════════════════")
@@ -482,7 +582,7 @@ func printCloudResults(results []*runner.TestResult, host, org string) {
 	fmt.Println("──────────────────────────────────────────────────────────────────")
 }
 
-func printCloudSummary(results []*runner.TestResult) int {
+func printCloudSummary(results []*runner.TestResult, planned int, sweepLeaks []string, cleanup bool) int {
 	var passed, failed, errored int
 	var totalDuration time.Duration
 	var failures []string
@@ -508,7 +608,11 @@ func printCloudSummary(results []*runner.TestResult) int {
 	fmt.Printf("  Passed   : %d\n", passed)
 	fmt.Printf("  Failed   : %d\n", failed)
 	fmt.Printf("  Errors   : %d\n", errored)
-	fmt.Printf("  Duration : %.1fs\n", totalDuration.Seconds())
+	notRun := planned - len(results)
+	if notRun > 0 {
+		fmt.Printf("  Not run  : %d (interrupted)\n", notRun)
+	}
+	fmt.Printf("  Duration : %.1fs (sum of per-test durations)\n", totalDuration.Seconds())
 
 	if len(failures) > 0 {
 		fmt.Println()
@@ -517,10 +621,26 @@ func printCloudSummary(results []*runner.TestResult) int {
 			fmt.Printf("    ✗ %s\n", f)
 		}
 	}
+
+	// Per-test leaks already got a second chance in the sweep; only what the
+	// sweep could not remove is still leaked.
+	if len(sweepLeaks) > 0 {
+		fmt.Println()
+		fmt.Println("  LEAKED RESOURCES (could not be destroyed/deleted):")
+		for _, l := range sweepLeaks {
+			fmt.Printf("    ! %s\n", l)
+		}
+		fmt.Println("  Workspaces with resources were KEPT so their state can still be destroyed.")
+		fmt.Println("  Fix the cause (e.g. refresh AWS creds) and run: cloud-runner --purge")
+	} else if !cleanup {
+		fmt.Println()
+		fmt.Println("  --no-cleanup: workspaces, policy sets and AWS resources were kept.")
+		fmt.Println("  Remove them with: cloud-runner --purge")
+	}
 	fmt.Println("══════════════════════════════════════════════════════════════════")
 	fmt.Println()
 
-	if failed > 0 || errored > 0 {
+	if failed > 0 || errored > 0 || notRun > 0 || len(sweepLeaks) > 0 {
 		return 1
 	}
 	return 0

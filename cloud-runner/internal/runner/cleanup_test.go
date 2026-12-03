@@ -2,9 +2,12 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"cloud-runner/internal/config"
 	"cloud-runner/internal/hcptf"
@@ -14,11 +17,37 @@ import (
 )
 
 type recordingCloudClient struct {
-	calls []string
+	mu        sync.Mutex
+	calls     []string
+	resources int // managed resources in state; set by apply, cleared by destroy
+
+	runErr     error
+	destroyErr error
 }
 
 func (c *recordingCloudClient) record(call string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.calls = append(c.calls, call)
+}
+
+func (c *recordingCloudClient) CancelActiveRuns(_ context.Context, _ string) error {
+	c.record("cancel-active-runs")
+	return nil
+}
+
+func (c *recordingCloudClient) ManagedResourceCount(_ context.Context, _ string) (int, error) {
+	c.record("count-resources")
+	return c.resources, nil
+}
+
+func (c *recordingCloudClient) SafeDeleteWorkspace(_ context.Context, _ string) error {
+	c.record("delete-workspace")
+	return nil
+}
+
+func (c *recordingCloudClient) FindPolicySetByName(_ context.Context, _ string) (string, error) {
+	return "", nil
 }
 
 func (c *recordingCloudClient) CreateWorkspace(_ context.Context, _, _ string) (string, error) {
@@ -33,11 +62,10 @@ func (c *recordingCloudClient) FindWorkspaceByName(_ context.Context, _ string) 
 
 func (c *recordingCloudClient) TriggerDestroyRun(_ context.Context, _ string) error {
 	c.record("trigger-destroy-run")
-	return nil
-}
-
-func (c *recordingCloudClient) DeleteWorkspace(_ context.Context, _ string) error {
-	c.record("delete-workspace")
+	if c.destroyErr != nil {
+		return c.destroyErr
+	}
+	c.resources = 0
 	return nil
 }
 
@@ -58,6 +86,10 @@ func (c *recordingCloudClient) UploadConfig(_ context.Context, _ string, _ []byt
 
 func (c *recordingCloudClient) TriggerRun(_ context.Context, _, _ string, _ bool) (*hcptf.RunResult, error) {
 	c.record("trigger-run")
+	if c.runErr != nil {
+		return nil, c.runErr
+	}
+	c.resources = 1
 	return &hcptf.RunResult{
 		RunID:       "run-1",
 		PlanStatus:  "applied",
@@ -73,49 +105,79 @@ func (c *recordingCloudClient) DeletePolicySet(_ context.Context, _ string) erro
 	return nil
 }
 
-func TestRunCleanupDeletesPolicySetWithWorkspaceCleanup(t *testing.T) {
-	client := &recordingCloudClient{}
-	cfg := &config.Config{Cleanup: true, TFPolicyBin: "tfpolicy"}
+func newTestRunner(client *recordingCloudClient, cleanup bool) *Runner {
+	cfg := &config.Config{Cleanup: cleanup, Parallel: 1, TFPolicyBin: "tfpolicy"}
 	r := newRunner(client, cfg, "project-1", "")
 	r.local = &localrun.Runner{}
+	return r
+}
 
-	result := r.Run(context.Background(), testCaseForCleanupTest(t))
+// Policy set must be detached BEFORE the destroy run (fixtures that deny
+// deletes would otherwise block their own destroy), and the workspace deleted
+// only after the destroy emptied its state.
+func TestRunCleanupDetachesPolicyThenDestroysThenDeletes(t *testing.T) {
+	client := &recordingCloudClient{}
+	result := newTestRunner(client, true).Run(context.Background(), testCaseForCleanupTest(t))
 	if result.FatalErr != nil {
 		t.Fatalf("Run() FatalErr = %v", result.FatalErr)
 	}
-
-	destroyAt := callIndex(client.calls, "trigger-destroy-run")
 	deletePolicyAt := callIndex(client.calls, "delete-policy-set")
+	destroyAt := callIndex(client.calls, "trigger-destroy-run")
 	deleteWorkspaceAt := callIndex(client.calls, "delete-workspace")
-	if destroyAt == -1 || deletePolicyAt == -1 || deleteWorkspaceAt == -1 {
-		t.Fatalf("calls = %v; want destroy, delete policy set, delete workspace", client.calls)
+	if deletePolicyAt == -1 || destroyAt == -1 || deleteWorkspaceAt == -1 {
+		t.Fatalf("calls = %v; want delete policy set, destroy, delete workspace", client.calls)
 	}
-	if deletePolicyAt < destroyAt {
-		t.Fatalf("delete-policy-set occurred before destroy run: %v", client.calls)
+	if !(deletePolicyAt < destroyAt && destroyAt < deleteWorkspaceAt) {
+		t.Fatalf("wrong order: %v", client.calls)
 	}
-	if deletePolicyAt > deleteWorkspaceAt {
-		t.Fatalf("delete-policy-set should be part of workspace cleanup before delete-workspace: %v", client.calls)
+	if len(result.Leaks) != 0 || !result.CleanupOK {
+		t.Fatalf("leaks = %v, CleanupOK = %v", result.Leaks, result.CleanupOK)
 	}
 }
 
-func TestRunNoCleanupKeepsPolicySetAndWorkspace(t *testing.T) {
+func TestRunNoCleanupKeepsEverything(t *testing.T) {
 	client := &recordingCloudClient{}
-	cfg := &config.Config{Cleanup: false, TFPolicyBin: "tfpolicy"}
-	r := newRunner(client, cfg, "project-1", "")
-	r.local = &localrun.Runner{}
-
-	result := r.Run(context.Background(), testCaseForCleanupTest(t))
+	result := newTestRunner(client, false).Run(context.Background(), testCaseForCleanupTest(t))
 	if result.FatalErr != nil {
 		t.Fatalf("Run() FatalErr = %v", result.FatalErr)
 	}
-	if callIndex(client.calls, "trigger-destroy-run") == -1 {
-		t.Fatalf("calls = %v; want destroy run preserved for applied resources", client.calls)
+	for _, call := range []string{"delete-policy-set", "trigger-destroy-run", "delete-workspace"} {
+		if callIndex(client.calls, call) != -1 {
+			t.Fatalf("%s called with Cleanup=false: %v", call, client.calls)
+		}
 	}
-	if callIndex(client.calls, "delete-policy-set") != -1 {
-		t.Fatalf("delete-policy-set called with Cleanup=false: %v", client.calls)
+}
+
+// A failing run (timeout, API error, Ctrl-C) must still tear everything down.
+func TestRunErrorStillTearsDown(t *testing.T) {
+	client := &recordingCloudClient{runErr: errors.New("timeout waiting for run")}
+	client.resources = 2 // partial apply left resources behind
+	result := newTestRunner(client, true).Run(context.Background(), testCaseForCleanupTest(t))
+	if result.FatalErr == nil {
+		t.Fatal("want FatalErr")
 	}
-	if callIndex(client.calls, "delete-workspace") != -1 {
-		t.Fatalf("delete-workspace called with Cleanup=false: %v", client.calls)
+	if callIndex(client.calls, "trigger-destroy-run") == -1 || callIndex(client.calls, "delete-workspace") == -1 {
+		t.Fatalf("calls = %v; want destroy + delete after run error", client.calls)
+	}
+}
+
+// Canceled context (Ctrl-C) before the run: no run starts, cleanup still runs.
+func TestRunCanceledContextStillCleansUp(t *testing.T) {
+	client := &recordingCloudClient{}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := newTestRunner(client, true)
+	r.runSlots <- struct{}{} // all slots busy, so the run waits and sees ctx cancel
+	cancel()
+	go func() { time.Sleep(50 * time.Millisecond); <-r.runSlots }() // free slot for teardown
+	result := r.Run(ctx, testCaseForCleanupTest(t))
+	if !errors.Is(result.FatalErr, context.Canceled) {
+		t.Fatalf("FatalErr = %v, want context.Canceled", result.FatalErr)
+	}
+	if callIndex(client.calls, "trigger-run") != -1 {
+		t.Fatalf("run started after cancel: %v", client.calls)
+	}
+	if callIndex(client.calls, "delete-workspace") == -1 {
+		t.Fatalf("workspace not cleaned up after cancel: %v", client.calls)
 	}
 }
 

@@ -23,7 +23,13 @@ const (
 	// If the HCP Terraform instance does not carry this build, the client will
 	// automatically fall back to the latest available alpha version.
 	DefaultTFVersion = "1.16.0-alpha20260626"
-	DefaultParallel       = 5
+	DefaultParallel  = 5
+	// DefaultPrepParallel bounds concurrent test lifecycles in cloud mode.
+	// Only the HCP run itself consumes one of the Parallel run slots; workspace,
+	// policy-set, upload and cleanup API work overlaps freely up to this limit.
+	DefaultPrepParallel = 20
+	// DefaultAWSVarset is the variable set that holds AWS creds for runs.
+	DefaultAWSVarset      = "aws-creds"
 	DefaultRunTimeoutMins = 20
 	WorkspacePrefix       = "regtest-"
 	PolicySetPrefix       = "regtest-polset-"
@@ -76,8 +82,16 @@ type Config struct {
 	// Whether to delete workspaces/policy-sets after each run (cloud mode only)
 	Cleanup bool
 
-	// Max concurrent test cases
+	// Max concurrent test cases (local) / max concurrent HCP runs (cloud)
 	Parallel int
+
+	// Cloud mode: max concurrent test lifecycles (prep/cleanup overlap runs)
+	PrepParallel int
+
+	// AWSVarset is the variable set the runner syncs AWS creds into.
+	AWSVarset string
+	// SyncAWSCreds pushes AWS_* env creds into AWSVarset before running.
+	SyncAWSCreds bool
 
 	// Per-run timeout in minutes (cloud mode only)
 	RunTimeoutMins int

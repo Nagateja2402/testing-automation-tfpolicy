@@ -17,6 +17,7 @@ import (
 
 	"cloud-runner/internal/config"
 )
+
 // Client wraps the go-tfe client with helpers scoped to cloud-runner.
 type Client struct {
 	tfe *tfe.Client
@@ -248,7 +249,9 @@ func (c *Client) createPolicySet(ctx context.Context, name, testID, wsID string,
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var result struct {
-			Data struct{ ID string `json:"id"` } `json:"data"`
+			Data struct {
+				ID string `json:"id"`
+			} `json:"data"`
 		}
 		if err := json.Unmarshal(respBody, &result); err != nil {
 			return "", fmt.Errorf("parsing policy set response: %w", err)
@@ -279,6 +282,11 @@ func (c *Client) createPolicySet(ctx context.Context, name, testID, wsID string,
 	return "", fmt.Errorf("creating policy set %s: HTTP %d: %s", name, resp.StatusCode, string(respBody))
 }
 
+// FindPolicySetByName returns the ID of the named policy set, or "" if absent.
+func (c *Client) FindPolicySetByName(ctx context.Context, name string) (string, error) {
+	return c.findPolicySetByName(ctx, name)
+}
+
 // findPolicySetByName searches the org for a policy set with the given name.
 func (c *Client) findPolicySetByName(ctx context.Context, name string) (string, error) {
 	apiURL := fmt.Sprintf("https://%s/api/v2/organizations/%s/policy-sets?page%%5Bsize%%5D=100", c.cfg.Host, c.cfg.Org)
@@ -296,7 +304,9 @@ func (c *Client) findPolicySetByName(ctx context.Context, name string) (string, 
 	var result struct {
 		Data []struct {
 			ID         string `json:"id"`
-			Attributes struct{ Name string `json:"name"` } `json:"attributes"`
+			Attributes struct {
+				Name string `json:"name"`
+			} `json:"attributes"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
@@ -432,10 +442,10 @@ func (c *Client) ListRegtestPolicySets(ctx context.Context) ([]RegtestResource, 
 
 // PurgeResult summarises the outcome of a purge operation.
 type PurgeResult struct {
-	PolicySetsDeleted  int
-	WorkspacesDeleted  int
-	PolicySetErrors    []string
-	WorkspaceErrors    []string
+	PolicySetsDeleted int
+	WorkspacesDeleted int
+	PolicySetErrors   []string
+	WorkspaceErrors   []string
 }
 
 // PurgeAll deletes every regtest workspace and policy set found in the org.
@@ -463,15 +473,11 @@ func (c *Client) PurgeAll(ctx context.Context) (*PurgeResult, error) {
 		}
 	}
 
-	// Destroy then delete each workspace.
+	// Destroy, verify the state is empty, then safe-delete each workspace.
+	// Workspaces that still manage resources are kept and reported.
 	for _, ws := range workspaces {
-		fmt.Printf("  [DESTROY] %s\n", ws.Name)
-		if err := c.TriggerDestroyRun(ctx, ws.ID); err != nil {
-			// Non-fatal: workspace may have no state (never applied).
-			// Log the warning and proceed to delete.
-			fmt.Printf("  [WARN]    %s: destroy run failed (may have no state): %v\n", ws.Name, err)
-		}
-		if err := c.DeleteWorkspace(ctx, ws.ID); err != nil {
+		fmt.Printf("  [TEARDOWN] %s\n", ws.Name)
+		if err := TeardownWorkspace(ctx, c, ws.ID, DirectGate); err != nil {
 			result.WorkspaceErrors = append(result.WorkspaceErrors,
 				fmt.Sprintf("%s (%s): %v", ws.Name, ws.ID, err))
 		} else {
@@ -580,10 +586,10 @@ type RunResult struct {
 // applyIfAllowed controls whether apply is confirmed after plan passes.
 func (c *Client) TriggerRun(ctx context.Context, wsID, cvID string, applyIfAllowed bool) (*RunResult, error) {
 	run, err := c.tfe.Runs.Create(ctx, tfe.RunCreateOptions{
-		Message: tfe.String("cloud-runner regression test"),
-		Workspace: &tfe.Workspace{ID: wsID},
+		Message:              tfe.String("cloud-runner regression test"),
+		Workspace:            &tfe.Workspace{ID: wsID},
 		ConfigurationVersion: &tfe.ConfigurationVersion{ID: cvID},
-		AutoApply: tfe.Bool(true),
+		AutoApply:            tfe.Bool(true),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating run: %w", err)
@@ -674,22 +680,41 @@ func (c *Client) TriggerRun(ctx context.Context, wsID, cvID string, applyIfAllow
 	return result, nil
 }
 
-// TriggerDestroyRun queues a destroy run and waits for it to complete.
-// Errors are non-fatal (cleanup best-effort).
+// TriggerDestroyRun queues a destroy run, waits for it to finish, and returns
+// an error unless it actually completed. A destroy that times out is canceled
+// so it does not keep holding the workspace lock.
 func (c *Client) TriggerDestroyRun(ctx context.Context, wsID string) error {
 	run, err := c.tfe.Runs.Create(ctx, tfe.RunCreateOptions{
-		Message:      tfe.String("cloud-runner cleanup destroy"),
-		Workspace:    &tfe.Workspace{ID: wsID},
-		IsDestroy:    tfe.Bool(true),
-		AutoApply:    tfe.Bool(true),
+		Message:   tfe.String("cloud-runner cleanup destroy"),
+		Workspace: &tfe.Workspace{ID: wsID},
+		IsDestroy: tfe.Bool(true),
+		AutoApply: tfe.Bool(true),
 	})
 	if err != nil {
 		return fmt.Errorf("creating destroy run: %w", err)
 	}
 
 	deadline := time.Now().Add(15 * time.Minute)
-	_, err = c.waitForRunStatus(context.Background(), run.ID, deadline, isApplyTerminal)
-	return err
+	status, err := c.waitForRunStatus(ctx, run.ID, deadline, isApplyTerminal)
+	if err != nil {
+		_ = c.tfe.Runs.Cancel(context.Background(), run.ID, tfe.RunCancelOptions{})
+		return fmt.Errorf("destroy run %s: %w", run.ID, err)
+	}
+	switch tfe.RunStatus(status) {
+	case tfe.RunApplied, tfe.RunPlannedAndFinished:
+		return nil
+	}
+
+	var logs string
+	if planID, e := c.planIDForRun(ctx, run.ID); e == nil {
+		l, _ := c.fetchPlanLog(ctx, planID)
+		logs += l
+	}
+	if applyID, e := c.applyIDForRun(ctx, run.ID); e == nil {
+		l, _ := c.fetchApplyLog(ctx, applyID)
+		logs += l
+	}
+	return classifyDestroyFailure(run.ID, status, logs)
 }
 
 // ---------------------------------------------------------------------------
@@ -717,7 +742,7 @@ func (c *Client) waitForRunStatus(
 		select {
 		case <-ctx.Done():
 			return status, ctx.Err()
-		case <-time.After(8 * time.Second):
+		case <-time.After(3 * time.Second):
 		}
 	}
 }

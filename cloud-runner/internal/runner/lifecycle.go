@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"cloud-runner/internal/config"
+	"cloud-runner/internal/hcptf"
 	"cloud-runner/internal/index"
 	"cloud-runner/internal/testcase"
 )
@@ -39,43 +40,47 @@ func (r *Runner) Run(ctx context.Context, tc testcase.TestCase) *TestResult {
 
 	var err error
 	wsID, err = r.client.CreateWorkspace(ctx, wsName, r.projectID)
-	if err != nil {
-		if isNameConflict(err) {
-			fmt.Printf("  [WARN] workspace %s already exists — purging and retrying\n", wsName)
-			if staleID, lookupErr := r.client.FindWorkspaceByName(ctx, wsName); lookupErr == nil && staleID != "" {
-				_ = r.client.TriggerDestroyRun(ctx, staleID)
-				_ = r.client.DeleteWorkspace(ctx, staleID)
+	if err != nil && isNameConflict(err) {
+		// Leftover from an interrupted run: tear it down safely (destroying
+		// whatever it still manages) before reusing the name.
+		fmt.Printf("  [WARN] workspace %s already exists — tearing down and retrying\n", wsName)
+		if stalePS, _ := r.client.FindPolicySetByName(ctx, psName); stalePS != "" {
+			_ = r.client.DeletePolicySet(context.Background(), stalePS) // detach so it cannot block the destroy
+		}
+		if staleID, lookupErr := r.client.FindWorkspaceByName(ctx, wsName); lookupErr == nil && staleID != "" {
+			if tdErr := r.Teardown(staleID); tdErr != nil {
+				result.Leaks = append(result.Leaks, fmt.Sprintf("stale workspace %s (%s): %v", wsName, staleID, tdErr))
 			}
-			wsID, err = r.client.CreateWorkspace(ctx, wsName, r.projectID)
 		}
-		if err != nil {
-			result.FatalErr = fmt.Errorf("create workspace: %w", err)
-			result.Duration = time.Since(start)
-			return result
-		}
+		wsID, err = r.client.CreateWorkspace(ctx, wsName, r.projectID)
+	}
+	if err != nil {
+		result.FatalErr = fmt.Errorf("create workspace: %w", err)
+		result.Duration = time.Since(start)
+		return result
 	}
 
+	// Single cleanup path for EVERY exit: success, expectation mismatch, API
+	// error, run timeout, Ctrl-C and panics all unwind through here.
 	defer func() {
-		result.Duration = time.Since(start)
+		defer func() { result.Duration = time.Since(start) }()
 		if !r.cfg.Cleanup {
+			// Kept for inspection, including any AWS resources; --purge removes them.
 			return
 		}
-		cleanupCtx := context.Background()
-		cleanupOK := true
-		// Keep the policy set until workspace cleanup so policy-check details remain visible in HCP Terraform.
+		result.CleanupOK = true
+		// Detach the policy set first: many fixtures deny/error on delete
+		// (OP-DEL/OP-ERR/OP-INF suites) and would block their own destroy run.
 		if psID != "" {
-			if e := r.client.DeletePolicySet(cleanupCtx, psID); e != nil {
-				fmt.Printf("  [CLEANUP ERR] delete policy set %s: %v\n", psID, e)
-				cleanupOK = false
+			if e := r.client.DeletePolicySet(context.Background(), psID); e != nil {
+				result.Leaks = append(result.Leaks, fmt.Sprintf("policy set %s (%s): %v", psName, psID, e))
+				result.CleanupOK = false
 			}
 		}
-		if wsID != "" {
-			if e := r.client.DeleteWorkspace(cleanupCtx, wsID); e != nil {
-				fmt.Printf("  [CLEANUP ERR] delete workspace %s: %v\n", wsID, e)
-				cleanupOK = false
-			}
+		if e := r.Teardown(wsID); e != nil {
+			result.Leaks = append(result.Leaks, fmt.Sprintf("workspace %s (%s): %v", wsName, wsID, e))
+			result.CleanupOK = false
 		}
-		result.CleanupOK = cleanupOK
 	}()
 
 	psID, err = r.client.CreatePolicySet(ctx, psName, tc.ID, wsID)
@@ -102,7 +107,12 @@ func (r *Runner) Run(ctx context.Context, tc testcase.TestCase) *TestResult {
 	}
 
 	needsApply := tc.ExpectApply != index.ExpectNA
-	runResult, err := r.client.TriggerRun(ctx, wsID, cvID, needsApply)
+	var runResult *hcptf.RunResult
+	err = r.withRunSlot(ctx, func() error {
+		var runErr error
+		runResult, runErr = r.client.TriggerRun(ctx, wsID, cvID, needsApply)
+		return runErr
+	})
 	if runResult != nil {
 		result.RunID = runResult.RunID
 	}
@@ -133,29 +143,6 @@ func (r *Runner) Run(ctx context.Context, tc testcase.TestCase) *TestResult {
 		result.Apply.Match = expectationMet(tc.ExpectApply, got, runResult.ApplyLog+runResult.PlanLog)
 		if !result.Apply.Match {
 			result.Apply.Note = truncate(runResult.ApplyLog, 5)
-		}
-	}
-
-	if needsApply && (runResult.FinalStatus == "applied" || runResult.FinalStatus == "errored") {
-		if runResult.FinalStatus == "errored" {
-			result.Apply.Note += " [WARNING: apply errored — resources created before the failure may not be in Terraform state and will NOT be destroyed by the destroy run; delete them manually (e.g. CloudWatch log groups, S3 buckets)]"
-		}
-		destroyCtx := context.Background()
-		// Detach the test's own policy set BEFORE triggering the cleanup destroy run.
-		// Many test fixtures intentionally install policies that deny/error on delete
-		// or update operations (OP-DEL/OP-ERR/OP-INF suites); if the policy set is
-		// still attached, the destroy run itself gets blocked by the very policy it
-		// was created to exercise, leaving the AWS resources (e.g. S3 buckets) orphaned.
-		if psID != "" {
-			if e := r.client.DeletePolicySet(destroyCtx, psID); e != nil {
-				result.Apply.Note += fmt.Sprintf(" [pre-destroy policy set cleanup warning: %v]", e)
-			} else {
-				// Prevent the deferred cleanup from attempting to delete it again.
-				psID = ""
-			}
-		}
-		if e := r.client.TriggerDestroyRun(destroyCtx, wsID); e != nil {
-			result.Apply.Note += fmt.Sprintf(" [destroy warning: %v]", e)
 		}
 	}
 
