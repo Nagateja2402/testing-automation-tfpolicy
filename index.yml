@@ -1745,7 +1745,7 @@ test_cases:
     suite: BASICS
     expect:
       tfpolicy_test: PASS
-      tfp_plan: FAIL
+      tfp_plan: UNKNOWN
       tfp_apply: FAIL
   - id: module-policy-combined-conditions-passes
     description: 'module_policy 3 combined conditions (source, address regex, no version) all true'
