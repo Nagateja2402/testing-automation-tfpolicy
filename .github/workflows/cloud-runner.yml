@@ -3,6 +3,14 @@ name: Cloud Runner
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: "HCP Terraform environment (selects the GitHub Environment holding its token/host/oauth)"
+        required: true
+        default: staging
+        type: choice
+        options:
+          - staging
+          - prod
       test_id:
         description: "Optional test ID or comma-separated test IDs. Leave blank to run the full suite."
         required: false
@@ -14,7 +22,7 @@ on:
         type: boolean
 
 run-name: >-
-  cloud-runner ${{
+  cloud-runner [${{ inputs.target }}] ${{
     inputs.test_id != '' && format('({0})', inputs.test_id) || '(full suite)'
   }}
 
@@ -22,6 +30,12 @@ jobs:
   cloud-runner:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    # TFE_TOKEN, TFE_HOST and TFE_OAUTH_TOKEN_ID come from this environment;
+    # TERRAFORM_VERSION, ORG_ID and VCS_* are shared repo-level variables.
+    environment: ${{ inputs.target }}
+    concurrency:
+      group: cloud-runner-${{ inputs.target }}
+      cancel-in-progress: false
 
     defaults:
       run:
@@ -137,6 +151,7 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
           echo "Cloud runner configuration:"
+          echo "  target            : ${{ inputs.target }}"
           echo "  host              : ${host}"
           echo "  org               : ${org_id}"
           echo "  terraform_version : ${tf_version}"
