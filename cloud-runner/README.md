@@ -113,6 +113,29 @@ The run URL is printed in the results table so you can open it directly in the H
 
 ---
 
+## Stacks mode
+
+`--stacks` (implies `--cloud`) runs every test that has `expect.stacks_plan` in `index.yml` as an HCP Terraform Stack instead of a workspace:
+
+1. Build the Stack configuration from the test's `main.tf` (`TestCase.StackTarball`) 
+2. Create Stack `regtest-<ID>` in `--stacks-project` and the VCS-backed `tfpolicy` policy set `regtest-polset-stack-<ID>` (policies from `tests/<ID>` in `--vcs-repo`/`--vcs-branch`, via `--oauth-token-id`) attached to it
+3. Upload the Stack as a **speculative** configuration (plan only), wait for the deployment plan
+4. Read the Stack policy evaluation of the plan step and compare it with `stacks_plan` (same classification as `tfp_plan`)
+5. Delete the policy set and the Stack (unless `--no-cleanup`)
+
+```bash
+./cloud-runner --stacks --test-id basics-s3-encryption-required-blocks
+./cloud-runner --stacks --parallel 8 --prep-parallel 8
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--stacks` | `false` | Stacks track (implies `--cloud`) |
+| `--stacks-project` | `stacks-regtest` | Project for Stacks; Stacks must be enabled in the org |
+| `--stacks-tf-version` | `1.17.3` | Written to `.terraform-version`; Stack policies need Terraform 1.17+ |
+
+Limitations of Stacks: policies are evaluated after the plan only (no Init or Apply stage) and cannot be overridden. Scope and design: "Stacks track" in `../README.md`.
+
 ## Test case structure
 
 Each subdirectory of `regression-testing/` is one test case. `cloud-runner` looks for:

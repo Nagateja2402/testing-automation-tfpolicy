@@ -39,9 +39,11 @@ type TestResult struct {
 	Plan       PhaseResult          // L2 — tfp plan, run on HCP Terraform
 	Apply      PhaseResult          // L3 — tfp apply, run on HCP Terraform
 	RunID      string
-	Duration   time.Duration
-	CleanupOK  bool
-	FatalErr   error
+	// StackID is set by the Stacks track (RunStacks).
+	StackID   string
+	Duration  time.Duration
+	CleanupOK bool
+	FatalErr  error
 	// Leaks lists HCP/AWS resources this test created that could not be
 	// removed. Non-empty Leaks fail the suite even when expectations matched.
 	Leaks []string
@@ -63,11 +65,13 @@ func (r *TestResult) Overall() string {
 
 // Runner manages state for executing test cases.
 type Runner struct {
-	client     cloudClient
-	cfg        *config.Config
-	projectID  string
-	resultsDir string
-	local      *localrun.Runner
+	client          cloudClient
+	cfg             *config.Config
+	projectID       string
+	resultsDir      string
+	local           *localrun.Runner
+	stacks          stacksClient
+	stacksProjectID string
 	// runSlots caps concurrent HCP runs (test + destroy runs share it). All
 	// other lifecycle steps run outside the slot so they never idle a run slot.
 	runSlots chan struct{}

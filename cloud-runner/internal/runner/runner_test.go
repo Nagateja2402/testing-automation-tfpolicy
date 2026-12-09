@@ -188,3 +188,26 @@ func TestIsNameConflict(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyStackEvaluation(t *testing.T) {
+	cases := []struct {
+		name string
+		ev   *hcptf.StackEvaluation
+		want string
+	}{
+		{"passed", &hcptf.StackEvaluation{Status: "passed", Passed: 1}, index.ExpectPass},
+		{"advisory failure does not block", &hcptf.StackEvaluation{Status: "passed", AdvisoryFailed: 1}, index.ExpectPass},
+		{"mandatory failure", &hcptf.StackEvaluation{Status: "failed", MandatoryFailed: 1}, index.ExpectFail},
+		{"overridable counts as failure (Stacks cannot override)", &hcptf.StackEvaluation{Status: "failed", MandatoryOverridableFailed: 1}, index.ExpectFail},
+		{"errored policy (setup error)", &hcptf.StackEvaluation{Status: "errored", Errored: 1}, index.ExpectFail},
+		{"evaluation level error", &hcptf.StackEvaluation{Status: "errored", Error: "tool_version_error: x"}, index.ExpectFail},
+		{"unknown", &hcptf.StackEvaluation{Status: "unknown", Unknown: 1}, index.ExpectUnknown},
+		{"fail beats unknown", &hcptf.StackEvaluation{Status: "failed", MandatoryFailed: 1, Unknown: 1}, index.ExpectFail},
+		{"nil", nil, StatusError},
+	}
+	for _, c := range cases {
+		if got := classifyStackEvaluation(c.ev); got != c.want {
+			t.Errorf("%s: got %s, want %s", c.name, got, c.want)
+		}
+	}
+}

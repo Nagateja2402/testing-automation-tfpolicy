@@ -6,8 +6,9 @@ A three-level regression test suite for the `tfpolicy` `getresources()` dependen
 
 ```
 regression-testing/
-├── cloud-runner/         # Unified test runner (Go) — local and HCP Terraform modes
+├── cloud-runner/         # Unified test runner (Go) — local, HCP Terraform and Stacks modes
 ├── index.yml             # Source of truth: test cases + expected outcomes
+├── plan.md               # Plan: unified runner
 ├── run_tests.sh          # DEPRECATED shim → delegates to cloud-runner
 ├── results/              # Per-test logs (git-ignored)
 └── tests/                # All test case directories
@@ -15,6 +16,15 @@ regression-testing/
         ├── *.policy.hcl      # Policy under test
         ├── *.policytest.hcl  # Mock test data (no EXPECT directives — see index.yml)
         └── main.tf           # Terraform config (only for tfp plan/apply cases)
+```
+
+## Stacks track
+
+Tests that have `expect.stacks_plan` in `index.yml` can also be run as an **HCP Terraform Stack**: the runner builds a Stack from the test's `main.tf` (nothing is stored in `tests/`), attaches the test's policies to it and checks the plan-stage policy result. Stacks evaluate policies at plan only (no Init/Apply stage, no override), so only plan-level expectations apply. Scope: the tests from `basics-complex-validation-dms-endpoint` to `feature-test-cross-resource-reference-l1` (alphabetical) that have a `main.tf` (99). Dropped because they need the Apply stage: `e2e-ternary-unknown-at-plan-resolves-pass-at-apply`, `e2e-unknown-at-plan-resolves-pass-at-apply`, `feature-operation-split-create-delete-e2e`. Design: the Stack has one component and one deployment, a placeholder-credential aws provider with the region of `main.tf`, `.terraform-version` and an embedded provider lock file; it is uploaded as a speculative (plan-only) configuration. The policy set is the same VCS-backed policy set as on workspaces (`policies-path: tests/<ID>`, needs `--oauth-token-id`, `--vcs-repo`, `--vcs-branch` and the policies pushed to that branch), attached to the Stack. Names: Stack `regtest-<ID>`, policy set `regtest-polset-stack-<ID>` (the infix keeps it distinct from the workspace track's `regtest-polset-<ID>`).
+
+```sh
+./cloud-runner/cloud-runner --stacks                                   # all 99 Stacks tests (plan-only, nothing applied)
+./cloud-runner/cloud-runner --stacks --test-id basics-s3-encryption-required-blocks
 ```
 
 ## Test Levels
@@ -57,6 +67,8 @@ test_cases:
 | `ERROR_CONTAINS: <text>` | Non-zero exit AND output contains `<text>` |
 | `N/A` | Skip this level silently |
 
+`expect.stacks_plan` (optional) takes `PASS`, `FAIL`, `UNKNOWN` or `N/A` with the meaning of `tfp_plan` (a mandatory failure or an errored policy is `FAIL`; `UNKNOWN` also accepts `PASS`).
+
 ## Running Tests
 
 ### Local mode (default)
@@ -92,9 +104,20 @@ cd cloud-runner && go build -o cloud-runner . && cd ..
 # Keep workspaces for inspection after run
 ./cloud-runner/cloud-runner --cloud --no-cleanup
 
-# Delete all regtest workspaces and policy sets
+# Delete all regtest workspaces, Stacks and policy sets
 ./cloud-runner/cloud-runner --purge
 ```
+
+### Stacks mode (HCP Terraform Stacks)
+
+```sh
+./cloud-runner/cloud-runner --stacks                       # every test with expect.stacks_plan
+./cloud-runner/cloud-runner --stacks --test-id <ID>,<ID>   # selected tests
+./cloud-runner/cloud-runner --stacks --parallel 8 --prep-parallel 8
+./cloud-runner/cloud-runner --purge                        # also deletes regtest-* Stacks
+```
+
+`--stacks` implies `--cloud` (same `--token`, `--org`, `--host`). Extra flags: `--stacks-project` (default `stacks-regtest`, must exist and have Stacks enabled in the org) and `--stacks-tf-version` (default `1.17.3`). Per-policy results are saved to `results/<ID>.stack_policy.log`. No AWS credentials are needed: the Stacks use placeholder credentials and nothing is applied.
 
 ### Environment variables
 
@@ -170,6 +193,7 @@ All output is saved under `results/` (git-ignored):
 | `<ID>.tfp_plan.log` | Output of `tfp plan --policies=.` |
 | `<ID>.tfp_apply.log` | Output of `tfp apply --policies=.` |
 | `<ID>.tfp_destroy.log` | Output of `tfp destroy` (always runs after apply) |
+| `<ID>.stack_policy.log` | Per-policy results of the Stack plan (`--stacks`) |
 
 ## Resource Cleanup
 

@@ -26,6 +26,10 @@ type Expect struct {
 	TFPolicyTest string `yaml:"tfpolicy_test"`
 	TFPPlan      string `yaml:"tfp_plan"`
 	TFPApply     string `yaml:"tfp_apply"`
+	// StacksPlan is the expected plan-stage policy result when the test's
+	// main.tf is deployed as an HCP Terraform Stack (--stacks). Optional;
+	// empty means N/A. Stacks evaluate policies at plan only.
+	StacksPlan string `yaml:"stacks_plan,omitempty"`
 }
 
 // TestCase is a single entry from index.yml.
@@ -82,6 +86,17 @@ func (idx *Index) Validate(testsDir string) error {
 			if err := validateExpect(val); err != nil {
 				errs = append(errs, fmt.Sprintf("%s expect.%s: %v", tc.ID, field, err))
 			}
+		}
+
+		// stacks_plan is optional; it only takes the plan-level values.
+		switch tc.Expect.StacksPlan {
+		case "", ExpectNA:
+		case ExpectPass, ExpectFail, ExpectUnknown:
+			if _, err := os.Stat(filepath.Join(testsDir, tc.ID, "main.tf")); os.IsNotExist(err) {
+				errs = append(errs, fmt.Sprintf("%s has stacks_plan=%q but tests/%s/main.tf does not exist", tc.ID, tc.Expect.StacksPlan, tc.ID))
+			}
+		default:
+			errs = append(errs, fmt.Sprintf("%s expect.stacks_plan: must be PASS, FAIL, UNKNOWN or N/A, got %q", tc.ID, tc.Expect.StacksPlan))
 		}
 
 		// If plan or apply is not N/A, main.tf must exist.

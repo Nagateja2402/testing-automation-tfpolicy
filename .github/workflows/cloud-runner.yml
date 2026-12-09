@@ -15,6 +15,11 @@ on:
         description: "Optional test ID or comma-separated test IDs. Leave blank to run the full suite."
         required: false
         type: string
+      stacks:
+        description: "Run the Stacks track (tests with expect.stacks_plan) instead of the workspace track."
+        required: false
+        default: false
+        type: boolean
       no_cleanup:
         description: "Keep workspaces and policy sets after the run."
         required: false
@@ -51,6 +56,7 @@ jobs:
       VCS_BRANCH_VAR: ${{ vars.VCS_BRANCH }}
       TEST_ID_INPUT: ${{ inputs.test_id }}
       NO_CLEANUP: ${{ inputs.no_cleanup }}
+      STACKS: ${{ inputs.stacks }}
 
     steps:
       - name: Checkout
@@ -191,6 +197,10 @@ jobs:
 
           if [ "${NO_CLEANUP}" = "true" ]; then
             args+=(--no-cleanup)
+          fi
+
+          if [ "${STACKS}" = "true" ]; then
+            args+=(--stacks)
           fi
 
           ./cloud-runner-bin "${args[@]}"

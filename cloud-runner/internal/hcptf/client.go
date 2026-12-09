@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -196,10 +197,19 @@ func (c *Client) FindWorkspaceByName(ctx context.Context, name string) (string, 
 // when the policy set is successfully created. We recover by searching for the
 // set by name after a 5xx.
 func (c *Client) CreatePolicySet(ctx context.Context, name, testID, wsID string) (string, error) {
-	return c.createPolicySet(ctx, name, testID, wsID, false)
+	return c.createPolicySet(ctx, name, testID, "workspaces", wsID, []string{"at_plan", "at_apply"}, false)
 }
 
-func (c *Client) createPolicySet(ctx context.Context, name, testID, wsID string, retried bool) (string, error) {
+// CreateStackPolicySet is CreatePolicySet for the Stacks track: the same
+// VCS-backed policy set (policies from tests/<testID>/ of the VCS repo), attached
+// to a Stack. Stacks evaluate policies at plan only.
+func (c *Client) CreateStackPolicySet(ctx context.Context, name, testID, stackID string) (string, error) {
+	return c.createPolicySet(ctx, name, testID, "stacks", stackID, []string{"at_plan"}, false)
+}
+
+// createPolicySet creates the VCS-backed policy set attached to one workspace
+// or Stack (scope is the relationship name: "workspaces" or "stacks").
+func (c *Client) createPolicySet(ctx context.Context, name, testID, scope, scopeID string, stages []string, retried bool) (string, error) {
 	payload := map[string]interface{}{
 		"data": map[string]interface{}{
 			"type": "policy-sets",
@@ -214,13 +224,13 @@ func (c *Client) createPolicySet(ctx context.Context, name, testID, wsID string,
 				},
 				// Policy files live under tests/<testID>/ in this repo.
 				"policies-path":       "tests/" + testID,
-				"evaluation-stages":   []string{"at_plan", "at_apply"},
+				"evaluation-stages":   stages,
 				"policy-tool-version": "latest",
 			},
 			"relationships": map[string]interface{}{
-				"workspaces": map[string]interface{}{
+				scope: map[string]interface{}{
 					"data": []map[string]string{
-						{"type": "workspaces", "id": wsID},
+						{"type": scope, "id": scopeID},
 					},
 				},
 			},
@@ -275,7 +285,7 @@ func (c *Client) createPolicySet(ctx context.Context, name, testID, wsID string,
 		if staleID, lookupErr := c.findPolicySetByName(ctx, name); lookupErr == nil && staleID != "" {
 			fmt.Printf("  [WARN] policy set %s already exists — deleting and retrying\n", name)
 			_ = c.DeletePolicySet(ctx, staleID)
-			return c.createPolicySet(ctx, name, testID, wsID, true)
+			return c.createPolicySet(ctx, name, testID, scope, scopeID, stages, true)
 		}
 	}
 
@@ -446,6 +456,8 @@ type PurgeResult struct {
 	WorkspacesDeleted int
 	PolicySetErrors   []string
 	WorkspaceErrors   []string
+	StacksDeleted     int
+	StackErrors       []string
 }
 
 // PurgeAll deletes every regtest workspace and policy set found in the org.
@@ -482,6 +494,19 @@ func (c *Client) PurgeAll(ctx context.Context) (*PurgeResult, error) {
 				fmt.Sprintf("%s (%s): %v", ws.Name, ws.ID, err))
 		} else {
 			result.WorkspacesDeleted++
+		}
+	}
+
+	// Stacks (speculative plans only, so nothing is deployed).
+	stacks, err := c.ListRegtestStacks(ctx)
+	if err != nil {
+		return result, err
+	}
+	for _, s := range stacks {
+		if err := c.DeleteStack(ctx, s.ID); err != nil {
+			result.StackErrors = append(result.StackErrors, fmt.Sprintf("%s (%s): %v", s.Name, s.ID, err))
+		} else {
+			result.StacksDeleted++
 		}
 	}
 
@@ -988,4 +1013,518 @@ func planPolicyBlocked(policyLog string) bool {
 
 func isNameConflictMsg(body string) bool {
 	return strings.Contains(strings.ToLower(body), "has already been taken")
+}
+
+// ---------------------------------------------------------------------------
+// Stacks
+// ---------------------------------------------------------------------------
+
+// This file covers HCP Terraform Stacks. go-tfe has no coverage of the Stack
+// policy evaluation endpoints, so the calls are raw JSON:API (like the
+// policy-set creation in client.go).
+
+// StackEvaluation is the aggregate of the Terraform policy evaluation of a
+// Stack plan (GET /stack-policy-evaluations/:id).
+type StackEvaluation struct {
+	ID                         string
+	Status                     string
+	Passed                     int
+	AdvisoryFailed             int
+	MandatoryFailed            int
+	MandatoryOverridableFailed int
+	Errored                    int
+	Unknown                    int
+	Error                      string // evaluation-level error (type: summary), if any
+}
+
+// StackResult is the outcome of one speculative Stack plan.
+type StackResult struct {
+	StackID      string
+	ConfigID     string
+	ConfigStatus string // completed | failed | errored | canceled
+	// ConfigDiagnostics is set when the configuration did not prepare.
+	ConfigDiagnostics string
+	RunStatus         string
+	Evaluation        *StackEvaluation
+	// PolicyJSON is the raw per-policy result JSON of every policy set outcome.
+	PolicyJSON string
+	// Messages are the error messages and summaries found in PolicyJSON.
+	Messages []string
+}
+
+// apiJSON performs a JSON:API call relative to /api/v2 (or an absolute URL)
+// and decodes the response into out (may be nil).
+func (c *Client) apiJSON(ctx context.Context, method, path string, body, out any) error {
+	target := path
+	if !strings.HasPrefix(path, "http") {
+		target = fmt.Sprintf("https://%s/api/v2%s", c.cfg.Host, path)
+	}
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, rdr)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(target, c.cfg.Host+"/api/") {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.Token) // archivist URLs carry their own auth
+	}
+	req.Header.Set("Content-Type", "application/vnd.api+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &apiError{Method: method, Path: path, Status: resp.StatusCode, Body: string(data)}
+	}
+	if out != nil && len(bytes.TrimSpace(data)) > 0 {
+		return json.Unmarshal(data, out)
+	}
+	return nil
+}
+
+type apiError struct {
+	Method, Path string
+	Status       int
+	Body         string
+}
+
+func (e *apiError) Error() string {
+	b := e.Body
+	if len(b) > 400 {
+		b = b[:400]
+	}
+	return fmt.Sprintf("%s %s: HTTP %d: %s", e.Method, e.Path, e.Status, b)
+}
+
+func isStatus(err error, status int) bool {
+	e, ok := err.(*apiError)
+	return ok && e.Status == status
+}
+
+// putBytes uploads raw bytes to an upload URL (archivist), without the API token.
+func (c *Client) putBytes(ctx context.Context, target string, data []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("PUT upload: HTTP %d: %s", resp.StatusCode, string(b))
+	}
+	return nil
+}
+
+func poll(ctx context.Context, interval, timeout time.Duration, what string, fn func() (bool, error)) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		done, err := fn()
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for %s: %w", what, ctx.Err())
+		case <-time.After(interval):
+		}
+	}
+}
+
+// LookupStacksProjectID returns the ID of the project Stacks are created in.
+func (c *Client) LookupStacksProjectID(ctx context.Context) (string, error) {
+	var out struct {
+		Data []struct {
+			ID         string `json:"id"`
+			Attributes struct {
+				Name string `json:"name"`
+			} `json:"attributes"`
+		} `json:"data"`
+	}
+	q := url.Values{"q": {c.cfg.StacksProject}, "page[size]": {"100"}}
+	if err := c.apiJSON(ctx, http.MethodGet, fmt.Sprintf("/organizations/%s/projects?%s", c.cfg.Org, q.Encode()), nil, &out); err != nil {
+		return "", fmt.Errorf("listing projects: %w", err)
+	}
+	for _, p := range out.Data {
+		if p.Attributes.Name == c.cfg.StacksProject {
+			return p.ID, nil
+		}
+	}
+	return "", fmt.Errorf("project %q not found in org %q", c.cfg.StacksProject, c.cfg.Org)
+}
+
+// CreateStack creates a Stack without a VCS connection.
+func (c *Client) CreateStack(ctx context.Context, name, projectID string) (string, error) {
+	var out struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	body := map[string]any{"data": map[string]any{
+		"type":       "stacks",
+		"attributes": map[string]any{"name": name},
+		"relationships": map[string]any{
+			"project": map[string]any{"data": map[string]string{"type": "projects", "id": projectID}},
+		},
+	}}
+	if err := c.apiJSON(ctx, http.MethodPost, "/stacks", body, &out); err != nil {
+		return "", fmt.Errorf("creating stack %s: %w", name, err)
+	}
+	return out.Data.ID, nil
+}
+
+type stackRef struct {
+	ID   string
+	Name string
+}
+
+func (c *Client) listStacks(ctx context.Context, prefix string) ([]stackRef, error) {
+	var found []stackRef
+	for page := 1; ; page++ {
+		var out struct {
+			Data []struct {
+				ID         string `json:"id"`
+				Attributes struct {
+					Name string `json:"name"`
+				} `json:"attributes"`
+			} `json:"data"`
+			Meta struct {
+				Pagination struct {
+					NextPage *int `json:"next-page"`
+				} `json:"pagination"`
+			} `json:"meta"`
+		}
+		path := fmt.Sprintf("/organizations/%s/stacks?page[size]=100&page[number]=%d", c.cfg.Org, page)
+		if err := c.apiJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+			return nil, fmt.Errorf("listing stacks: %w", err)
+		}
+		for _, s := range out.Data {
+			if strings.HasPrefix(s.Attributes.Name, prefix) {
+				found = append(found, stackRef{ID: s.ID, Name: s.Attributes.Name})
+			}
+		}
+		if out.Meta.Pagination.NextPage == nil {
+			return found, nil
+		}
+	}
+}
+
+// FindStackByName returns the ID of the named Stack, or "" if absent.
+func (c *Client) FindStackByName(ctx context.Context, name string) (string, error) {
+	stacks, err := c.listStacks(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	for _, s := range stacks {
+		if s.Name == name {
+			return s.ID, nil
+		}
+	}
+	return "", nil
+}
+
+// DeleteStack deletes a Stack; a Stack that is already gone is not an error.
+func (c *Client) DeleteStack(ctx context.Context, stackID string) error {
+	err := c.apiJSON(ctx, http.MethodDelete, "/stacks/"+stackID, nil, nil)
+	if isStatus(err, http.StatusNotFound) {
+		return nil
+	}
+	return err
+}
+
+// ListRegtestStacks returns all Stacks named with config.StackPrefix.
+func (c *Client) ListRegtestStacks(ctx context.Context) ([]RegtestResource, error) {
+	stacks, err := c.listStacks(ctx, config.StackPrefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RegtestResource, 0, len(stacks))
+	for _, s := range stacks {
+		out = append(out, RegtestResource{ID: s.ID, Name: s.Name})
+	}
+	return out, nil
+}
+
+// UploadStackConfig creates a speculative (plan-only, auto-approved) Stack
+// configuration and uploads the archive. Returns the configuration ID.
+func (c *Client) UploadStackConfig(ctx context.Context, stackID string, tarball []byte) (string, error) {
+	var cfg struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	body := map[string]any{"data": map[string]any{
+		"type":       "stack-configurations",
+		"attributes": map[string]any{"speculative": true},
+	}}
+	if err := c.apiJSON(ctx, http.MethodPost, "/stacks/"+stackID+"/stack-configurations", body, &cfg); err != nil {
+		return "", fmt.Errorf("creating stack configuration: %w", err)
+	}
+	var up struct {
+		Data struct {
+			SourceUploadURL string `json:"source-upload-url"`
+			Attributes      struct {
+				SourceUploadURL string `json:"source-upload-url"`
+			} `json:"attributes"`
+		} `json:"data"`
+	}
+	if err := c.apiJSON(ctx, http.MethodGet, "/stack-configurations/"+cfg.Data.ID+"/upload-url", nil, &up); err != nil {
+		return cfg.Data.ID, fmt.Errorf("fetching upload url: %w", err)
+	}
+	target := up.Data.SourceUploadURL
+	if target == "" {
+		target = up.Data.Attributes.SourceUploadURL
+	}
+	if target == "" {
+		return cfg.Data.ID, fmt.Errorf("upload url missing in response")
+	}
+	return cfg.Data.ID, c.putBytes(ctx, target, tarball)
+}
+
+func (c *Client) stackConfigDiagnostics(ctx context.Context, configID string) string {
+	var out struct {
+		Data []struct {
+			Attributes struct {
+				Summary string          `json:"summary"`
+				Detail  string          `json:"detail"`
+				Diags   json.RawMessage `json:"diags"`
+			} `json:"attributes"`
+		} `json:"data"`
+	}
+	if err := c.apiJSON(ctx, http.MethodGet, "/stack-configurations/"+configID+"/stack-diagnostics", nil, &out); err != nil {
+		return "diagnostics unavailable: " + err.Error()
+	}
+	var parts []string
+	for _, d := range out.Data {
+		s := d.Attributes.Summary + ": " + d.Attributes.Detail
+		if len(d.Attributes.Diags) > 0 && string(d.Attributes.Diags) != "null" {
+			s += " " + string(d.Attributes.Diags)
+		}
+		parts = append(parts, s)
+	}
+	return truncateRunes(strings.Join(parts, " | "), 700)
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n]) + "..."
+	}
+	return s
+}
+
+var runTerminal = map[string]bool{"succeeded": true, "failed": true, "abandoned": true, "canceled": true}
+
+// WaitStackPlan waits for the configuration to prepare, the deployment run of
+// the speculative configuration to finish and the policy evaluation of its
+// plan step, and returns the result. Policy failures end the run `failed`;
+// the evaluation, not the run status, is the verdict.
+func (c *Client) WaitStackPlan(ctx context.Context, stackID, configID string, timeout time.Duration) (*StackResult, error) {
+	res := &StackResult{StackID: stackID, ConfigID: configID}
+
+	err := poll(ctx, 4*time.Second, timeout, "stack configuration", func() (bool, error) {
+		var out struct {
+			Data struct {
+				Attributes struct {
+					Status string `json:"status"`
+				} `json:"attributes"`
+			} `json:"data"`
+		}
+		if err := c.apiJSON(ctx, http.MethodGet, "/stack-configurations/"+configID, nil, &out); err != nil {
+			return false, err
+		}
+		res.ConfigStatus = out.Data.Attributes.Status
+		switch res.ConfigStatus {
+		case "completed", "failed", "errored", "canceled":
+			return true, nil
+		}
+		return false, nil
+	})
+	if err != nil {
+		return res, err
+	}
+	if res.ConfigStatus != "completed" {
+		res.ConfigDiagnostics = c.stackConfigDiagnostics(ctx, configID)
+		return res, nil
+	}
+
+	var groupID string
+	err = poll(ctx, 3*time.Second, timeout, "deployment group", func() (bool, error) {
+		var out struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := c.apiJSON(ctx, http.MethodGet, "/stack-configurations/"+configID+"/stack-deployment-groups", nil, &out); err != nil {
+			return false, err
+		}
+		if len(out.Data) == 0 {
+			return false, nil
+		}
+		groupID = out.Data[0].ID
+		return true, nil
+	})
+	if err != nil {
+		return res, err
+	}
+
+	var runID string
+	err = poll(ctx, 4*time.Second, timeout, "deployment run", func() (bool, error) {
+		var out struct {
+			Data []struct {
+				ID         string `json:"id"`
+				Attributes struct {
+					Status string `json:"status"`
+				} `json:"attributes"`
+			} `json:"data"`
+		}
+		if err := c.apiJSON(ctx, http.MethodGet, "/stack-deployment-groups/"+groupID+"/stack-deployment-runs", nil, &out); err != nil {
+			return false, err
+		}
+		if len(out.Data) == 0 || !runTerminal[out.Data[0].Attributes.Status] {
+			return false, nil
+		}
+		runID, res.RunStatus = out.Data[0].ID, out.Data[0].Attributes.Status
+		return true, nil
+	})
+	if err != nil {
+		return res, err
+	}
+
+	var steps struct {
+		Data []struct {
+			ID         string `json:"id"`
+			Attributes struct {
+				OperationType string `json:"operation-type"`
+			} `json:"attributes"`
+		} `json:"data"`
+	}
+	if err := c.apiJSON(ctx, http.MethodGet, "/stack-deployment-runs/"+runID+"/stack-deployment-steps", nil, &steps); err != nil {
+		return res, err
+	}
+	stepID := ""
+	for _, s := range steps.Data {
+		if s.Attributes.OperationType == "plan" {
+			stepID = s.ID
+			break
+		}
+	}
+	if stepID == "" {
+		return res, fmt.Errorf("no plan step in deployment run %s (status %s)", runID, res.RunStatus)
+	}
+
+	err = poll(ctx, 3*time.Second, 3*time.Minute, "stack policy evaluation", func() (bool, error) {
+		var out struct {
+			Included []struct {
+				ID         string `json:"id"`
+				Type       string `json:"type"`
+				Attributes struct {
+					Status      string         `json:"status"`
+					ResultCount map[string]int `json:"result-count"`
+					Error       *struct {
+						Type    string `json:"type"`
+						Summary string `json:"summary"`
+						Detail  string `json:"detail"`
+					} `json:"error"`
+				} `json:"attributes"`
+			} `json:"included"`
+		}
+		if err := c.apiJSON(ctx, http.MethodGet, "/stack-deployment-steps/"+stepID+"?include=stack-operation.policy-evaluation", nil, &out); err != nil {
+			return false, err
+		}
+		for _, inc := range out.Included {
+			if inc.Type != "stack-policy-evaluations" {
+				continue
+			}
+			switch inc.Attributes.Status {
+			case "pending", "queued", "running":
+				return false, nil
+			}
+			rc := inc.Attributes.ResultCount
+			ev := &StackEvaluation{
+				ID: inc.ID, Status: inc.Attributes.Status,
+				Passed: rc["passed"], AdvisoryFailed: rc["advisory-failed"], MandatoryFailed: rc["mandatory-failed"],
+				MandatoryOverridableFailed: rc["mandatory-overridable-failed"], Errored: rc["errored"], Unknown: rc["unknown"],
+			}
+			if e := inc.Attributes.Error; e != nil {
+				ev.Error = fmt.Sprintf("%s: %s %s", e.Type, e.Summary, e.Detail)
+			}
+			res.Evaluation = ev
+			return true, nil
+		}
+		return false, nil
+	})
+	if err != nil {
+		return res, fmt.Errorf("no policy evaluation for plan step %s (run %s): %w", stepID, res.RunStatus, err)
+	}
+
+	c.collectStackPolicyResults(ctx, res)
+	return res, nil
+}
+
+// collectStackPolicyResults fetches the per-policy results of the evaluation
+// (best effort: the aggregate already decides the verdict).
+func (c *Client) collectStackPolicyResults(ctx context.Context, res *StackResult) {
+	var outcomes struct {
+		Data []struct {
+			Attributes struct {
+				PolicySetResultURL string `json:"policy-set-result-url"`
+			} `json:"attributes"`
+		} `json:"data"`
+	}
+	if err := c.apiJSON(ctx, http.MethodGet, "/stack-policy-evaluations/"+res.Evaluation.ID+"/stack-policy-set-outcomes", nil, &outcomes); err != nil {
+		return
+	}
+	var all []json.RawMessage
+	for _, o := range outcomes.Data {
+		if o.Attributes.PolicySetResultURL == "" {
+			continue
+		}
+		var results []struct {
+			Diagnostics []struct {
+				Summary   string `json:"summary"`
+				Resources []struct {
+					ErrorMessage string `json:"error_message"`
+				} `json:"resources"`
+			} `json:"diagnostics"`
+		}
+		var raw json.RawMessage
+		if err := c.apiJSON(ctx, http.MethodGet, o.Attributes.PolicySetResultURL, nil, &raw); err != nil {
+			continue
+		}
+		all = append(all, raw)
+		if json.Unmarshal(raw, &results) == nil {
+			for _, r := range results {
+				for _, d := range r.Diagnostics {
+					if len(d.Resources) == 0 && d.Summary != "" {
+						res.Messages = append(res.Messages, d.Summary)
+					}
+					for _, rr := range d.Resources {
+						if rr.ErrorMessage != "" {
+							res.Messages = append(res.Messages, rr.ErrorMessage)
+						}
+					}
+				}
+			}
+		}
+	}
+	if b, err := json.MarshalIndent(all, "", " "); err == nil {
+		res.PolicyJSON = string(b)
+	}
 }
