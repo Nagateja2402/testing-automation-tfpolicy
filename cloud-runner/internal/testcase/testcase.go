@@ -14,6 +14,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclwrite"
+
 	"cloud-runner/internal/index"
 )
 
@@ -294,27 +297,39 @@ provider "registry.terraform.io/hashicorp/aws" {
 const stackProviderConstraint = ">= 6.65.0, < 7.0.0"
 
 var (
-	providerBlockRe = regexp.MustCompile(`(?m)^provider "aws" \{([^}]*)\}\n?`)
-	regionRe        = regexp.MustCompile(`region\s*=\s*"([^"]+)"`)
-	versionLineRe   = regexp.MustCompile(`(?m)^[ \t]*version\s*=\s*"[^"]*"[ \t]*\n`)
-	blankRunRe      = regexp.MustCompile(`\n{3,}`)
+	regionRe      = regexp.MustCompile(`region\s*=\s*"([^"]+)"`)
+	versionLineRe = regexp.MustCompile(`(?m)^[ \t]*version\s*=\s*"[^"]*"[ \t]*\n`)
+	blankRunRe    = regexp.MustCompile(`\n{3,}`)
 )
 
 // transformForStack converts a workspace main.tf into a Stack module. It removes the
 // provider "aws" block (returning its region) and the version pins in
 // required_providers.
 func transformForStack(mainTF string) (module, region string, err error) {
-	m := providerBlockRe.FindStringSubmatchIndex(mainTF)
-	if m == nil {
+	f, diags := hclwrite.ParseConfig([]byte(mainTF), "main.tf", hcl.InitialPos)
+	if diags.HasErrors() {
+		return "", "", fmt.Errorf("parsing main.tf: %s", diags.Error())
+	}
+	var provider *hclwrite.Block
+	for _, blk := range f.Body().Blocks() {
+		if blk.Type() == "provider" && len(blk.Labels()) == 1 && blk.Labels()[0] == "aws" {
+			provider = blk
+			break
+		}
+	}
+	if provider == nil {
 		return "", "", fmt.Errorf(`main.tf has no provider "aws" block`)
 	}
-	body := mainTF[m[2]:m[3]]
-	r := regionRe.FindStringSubmatch(body)
+	attr := provider.Body().GetAttribute("region")
+	if attr == nil {
+		return "", "", fmt.Errorf(`provider "aws" block has no literal region`)
+	}
+	r := regionRe.FindStringSubmatch(string(attr.BuildTokens(nil).Bytes()))
 	if r == nil {
 		return "", "", fmt.Errorf(`provider "aws" block has no literal region`)
 	}
-	out := mainTF[:m[0]] + mainTF[m[1]:]
-	out = versionLineRe.ReplaceAllString(out, "")
+	f.Body().RemoveBlock(provider)
+	out := versionLineRe.ReplaceAllString(string(f.Bytes()), "")
 	out = blankRunRe.ReplaceAllString(out, "\n\n")
 	return out, r[1], nil
 }
