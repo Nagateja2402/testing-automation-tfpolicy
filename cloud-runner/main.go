@@ -32,6 +32,9 @@ Usage:
 Flags:
   --cloud         Run on HCP Terraform staging (default: local execution)
   --skip-tfp      Local mode only: skip tfp plan/apply (tfpolicy level only)
+  --stacks        Stacks track on HCP Terraform (implies --cloud): deploy each test that has
+                  expect.stacks_plan in index.yml as a speculative Stack plan and check the
+                  plan-stage policy result. Nothing is applied.
   --test-dir      Path to regression-testing/tests/ directory (default: ./tests)
   --index         Path to index.yml (default: <parent of test-dir>/index.yml)
   --test-id       Run only these test case ID(s) — single or comma-separated (default: run all)
@@ -48,7 +51,7 @@ Flags:
   --timeout       Per-run timeout in minutes (default: 20)
   --prep-parallel Max concurrent test lifecycles; workspace/policy-set/upload/cleanup
                   overlap with runs, only the HCP run holds a --parallel slot (default: 20)
-  --purge         Destroy + delete all regtest workspaces and policy sets then exit
+  --purge         Destroy + delete all regtest workspaces, Stacks and policy sets then exit
   --aws-varset    Variable set holding AWS creds for runs (default: aws-creds)
   --sync-aws-creds
                   Opt-in: push AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY /
@@ -57,6 +60,10 @@ Flags:
   --vcs-repo      GitHub repo (owner/name) for VCS-backed policy sets (env: VCS_REPO)
                   default: Nagateja2402/testing-automation-tfpolicy
   --vcs-branch    Branch to ingest policies from (env: VCS_BRANCH, default: main)
+
+  Stacks track only (--stacks):
+  --stacks-project     Project the Stacks are created in (default: stacks-regtest)
+  --stacks-tf-version  Terraform version of every Stack (default: 1.17.3; Stacks policies need 1.17+)
 
   Local mode only:
   --tfpolicy-bin  Path to tfpolicy binary (env: TFPOLICY_BIN, default: tfpolicy)
@@ -79,6 +86,10 @@ Examples:
   # HCP Terraform staging, single test
   cloud-runner --cloud --test-id getresources-vpc-has-compliant-flow-log-passes
 
+  # Stacks track: all tests with expect.stacks_plan, or a single one
+  cloud-runner --stacks
+  cloud-runner --stacks --test-id basics-s3-encryption-required-blocks
+
   # HCP Terraform, keep workspaces and print each run-id
   cloud-runner --cloud --no-cleanup --test-id basics-s3-encryption-required-passes,basics-regex-bucket-name-blocks
 `
@@ -90,6 +101,9 @@ func main() {
 
 	// Mode
 	fs.BoolVar(&cfg.Cloud, "cloud", false, "Run on HCP Terraform staging (default: local)")
+	fs.BoolVar(&cfg.Stacks, "stacks", false, "Stacks track on HCP Terraform (implies --cloud)")
+	fs.StringVar(&cfg.StacksProject, "stacks-project", config.DefaultStacksProject, "Project for Stacks (--stacks)")
+	fs.StringVar(&cfg.StacksTFVersion, "stacks-tf-version", config.DefaultStacksTFVersion, "Terraform version of every Stack (--stacks)")
 	fs.BoolVar(&cfg.SkipTFP, "skip-tfp", false, "Local mode: skip tfp plan/apply levels")
 
 	// Common
@@ -131,6 +145,9 @@ func main() {
 	}
 
 	cfg.Cleanup = !*noCleanup
+	if cfg.Stacks {
+		cfg.Cloud = true
+	}
 	cfg.FromEnv()
 
 	// Resolve test directory to absolute path.
@@ -189,7 +206,9 @@ func main() {
 		fatal("%v", err)
 	}
 
-	if cfg.Cloud {
+	if cfg.Stacks {
+		runStacks(cfg, idx)
+	} else if cfg.Cloud {
 		runCloud(cfg, idx, *purge)
 	} else {
 		runLocal(cfg, idx)
@@ -426,7 +445,7 @@ func runCloud(cfg *config.Config, idx *index.Index, _ bool) {
 	orderLongestFirst(cases, prev)
 
 	r := runner.New(client, cfg, projectID, resultsDir)
-	results := runCloudParallel(ctx, r, cases, max(cfg.PrepParallel, cfg.Parallel), !cfg.Cleanup)
+	results := runCloudParallel(ctx, r.Run, cases, max(cfg.PrepParallel, cfg.Parallel), !cfg.Cleanup)
 	saveDurations(durationsPath, prev, results)
 
 	// Safety net: anything named after this suite's tests that still exists
@@ -443,7 +462,7 @@ func runCloud(cfg *config.Config, idx *index.Index, _ bool) {
 	os.Exit(exitCode)
 }
 
-func runCloudParallel(ctx context.Context, r *runner.Runner, cases []testcase.TestCase, maxParallel int, showRunID bool) []*runner.TestResult {
+func runCloudParallel(ctx context.Context, run func(context.Context, testcase.TestCase) *runner.TestResult, cases []testcase.TestCase, maxParallel int, showRunID bool) []*runner.TestResult {
 	sem := make(chan struct{}, maxParallel)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -472,7 +491,7 @@ launch:
 					}
 				}()
 				fmt.Printf("  [START] %s\n", tc.ID)
-				res = r.Run(ctx, tc)
+				res = run(ctx, tc)
 			}()
 			if showRunID && res.RunID != "" {
 				fmt.Printf("  [DONE]  %s → %s (%.1fs) [run-id: %s]\n",
@@ -655,7 +674,7 @@ func fatal(format string, args ...any) {
 func runPurge(ctx context.Context, client *hcptf.Client, cfg *config.Config) {
 	fmt.Println()
 	fmt.Println("══════════════════════════════════════════════════════════════════")
-	fmt.Println("  cloud-runner — Purge regtest workspaces and policy sets")
+	fmt.Println("  cloud-runner — Purge regtest workspaces, Stacks and policy sets")
 	fmt.Printf("  Host : %s\n", cfg.Host)
 	fmt.Printf("  Org  : %s\n", cfg.Org)
 	fmt.Println("  Note : each workspace will have a destroy run queued before")
@@ -677,13 +696,155 @@ func runPurge(ctx context.Context, client *hcptf.Client, cfg *config.Config) {
 	for _, e := range result.WorkspaceErrors {
 		fmt.Printf("    [ERROR] %s\n", e)
 	}
+	fmt.Printf("  Stacks deleted      : %d\n", result.StacksDeleted)
+	for _, e := range result.StackErrors {
+		fmt.Printf("    [ERROR] %s\n", e)
+	}
 
 	fmt.Println()
-	if len(result.PolicySetErrors)+len(result.WorkspaceErrors) > 0 {
+	if len(result.PolicySetErrors)+len(result.WorkspaceErrors)+len(result.StackErrors) > 0 {
 		fmt.Println("  Purge completed with errors.")
 		os.Exit(1)
 	}
 	fmt.Println("  Purge completed successfully.")
 	fmt.Println("══════════════════════════════════════════════════════════════════")
 	fmt.Println()
+}
+
+// ── Stacks track ──────────────────────────────────────────────────────────────
+
+func runStacks(cfg *config.Config, idx *index.Index) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		stop()
+		fmt.Println("\n  [INTERRUPT] no new tests will start; tearing down in-flight tests (press Ctrl-C again to force quit — may leak resources)")
+	}()
+
+	client, err := hcptf.New(cfg)
+	if err != nil {
+		fatal("creating TFE client: %v", err)
+	}
+
+	var cases []testcase.TestCase
+	if ids := cfg.TestIDs(); len(ids) > 0 {
+		selected, err := testcase.DiscoverMany(cfg.TestDir, ids, idx)
+		if err != nil {
+			fatal("%v", err)
+		}
+		for _, tc := range selected {
+			if !tc.NeedsStacksRun() {
+				fmt.Printf("Skipping %s — no expect.stacks_plan in index.yml (or no main.tf).\n", tc.ID)
+				continue
+			}
+			cases = append(cases, tc)
+		}
+	} else {
+		cases, err = testcase.DiscoverStacks(cfg.TestDir, idx)
+		if err != nil {
+			fatal("discovering test cases: %v", err)
+		}
+	}
+	if len(cases) == 0 {
+		fmt.Println("No test cases found for the Stacks track.")
+		os.Exit(0)
+	}
+
+	printStacksHeader(cfg, len(cases))
+
+	projectID, err := client.LookupStacksProjectID(ctx)
+	if err != nil {
+		fatal("looking up Stacks project: %v", err)
+	}
+	fmt.Printf("  Project ID : %s\n\n", projectID)
+
+	resultsDir := filepath.Join(filepath.Dir(cfg.TestDir), "results")
+	if err := os.MkdirAll(resultsDir, 0o755); err != nil {
+		fatal("creating results dir: %v", err)
+	}
+
+	r := runner.New(client, cfg, projectID, resultsDir)
+	if !r.WithStacks(projectID) {
+		fatal("HCP client does not support Stacks")
+	}
+	results := runCloudParallel(ctx, r.RunStacks, cases, max(cfg.PrepParallel, cfg.Parallel), !cfg.Cleanup)
+
+	var leaks []string
+	if cfg.Cleanup {
+		leaks = sweepStackLeftovers(client, cases)
+	}
+
+	sort.Slice(results, func(i, j int) bool { return results[i].TestID < results[j].TestID })
+	printStacksResults(results)
+	os.Exit(printCloudSummary(results, len(cases), leaks, cfg.Cleanup))
+}
+
+// sweepStackLeftovers removes any Stack or policy set still named after one of
+// the tests and returns what could not be removed.
+func sweepStackLeftovers(client *hcptf.Client, cases []testcase.TestCase) []string {
+	ctx := context.Background()
+	var leaks []string
+	for _, tc := range cases {
+		psName := config.StackPolicySetPrefix + tc.ID
+		stackName := config.StackPrefix + tc.ID
+		if psID, err := client.FindPolicySetByName(ctx, psName); err != nil {
+			leaks = append(leaks, fmt.Sprintf("policy set %s: lookup failed: %v", psName, err))
+		} else if psID != "" {
+			fmt.Printf("  [SWEEP] policy set %s\n", psName)
+			if err := client.DeletePolicySet(ctx, psID); err != nil {
+				leaks = append(leaks, fmt.Sprintf("policy set %s (%s): %v", psName, psID, err))
+			}
+		}
+		if id, err := client.FindStackByName(ctx, stackName); err != nil {
+			leaks = append(leaks, fmt.Sprintf("stack %s: lookup failed: %v", stackName, err))
+		} else if id != "" {
+			fmt.Printf("  [SWEEP] stack %s\n", stackName)
+			if err := client.DeleteStack(ctx, id); err != nil {
+				leaks = append(leaks, fmt.Sprintf("stack %s (%s): %v", stackName, id, err))
+			}
+		}
+	}
+	return leaks
+}
+
+func printStacksHeader(cfg *config.Config, count int) {
+	fmt.Println()
+	fmt.Println("══════════════════════════════════════════════════════════════════")
+	fmt.Println("  cloud-runner — HCP Terraform Stacks track (plan-only)")
+	fmt.Printf("  Host       : %s\n", cfg.Host)
+	fmt.Printf("  Org        : %s\n", cfg.Org)
+	fmt.Printf("  Project    : %s\n", cfg.StacksProject)
+	fmt.Printf("  TF version : %s\n", cfg.StacksTFVersion)
+	fmt.Printf("  Cleanup    : %v\n", cfg.Cleanup)
+	fmt.Printf("  Run slots  : %d\n", cfg.Parallel)
+	fmt.Printf("  Prep pool  : %d\n", max(cfg.PrepParallel, cfg.Parallel))
+	fmt.Printf("  Timeout    : %dm\n", cfg.RunTimeoutMins)
+	fmt.Printf("  Test cases : %d\n", count)
+	fmt.Println("══════════════════════════════════════════════════════════════════")
+}
+
+func printStacksResults(results []*runner.TestResult) {
+	fmt.Println()
+	fmt.Println("──────────────────────────────────────────────────────────────────")
+	fmt.Printf("  %-15s  %-8s  %-8s  %-8s\n", "TEST ID", "OVERALL", "EXP", "GOT")
+	fmt.Println("──────────────────────────────────────────────────────────────────")
+	for _, r := range results {
+		overall := r.Overall()
+		marker := "✓"
+		if overall != runner.StatusPass {
+			marker = "✗"
+		}
+		fmt.Printf("  %s %-13s  %-8s  %-8s  %-8s\n", marker, r.TestID, overall, r.Plan.Expected, r.Plan.Got)
+		if r.FatalErr != nil {
+			fmt.Printf("    ERROR: %v\n", r.FatalErr)
+		}
+		if r.Plan.Note != "" && !r.Plan.Match {
+			fmt.Printf("    [STACK PLAN] %s\n", r.Plan.Note)
+		}
+		if r.StackID != "" && overall != runner.StatusPass {
+			fmt.Printf("    Stack: %s\n", r.StackID)
+		}
+	}
+	fmt.Println("──────────────────────────────────────────────────────────────────")
 }

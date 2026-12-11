@@ -79,9 +79,19 @@ cloud-runner --test-id getresources-vpc-has-compliant-flow-log-passes
 # HCP Terraform staging, all tests
 cloud-runner --cloud
 
+# Stacks track (HCP Terraform Stacks, plan-only; tests with expect.stacks_plan)
+cloud-runner --stacks [--test-id <ID>]
+
 # HCP Terraform staging, single test
 cloud-runner --cloud --test-id getresources-vpc-has-compliant-flow-log-passes
 ```
+
+## Stacks track notes
+
+- A test is part of the Stacks track when `index.yml` has `expect.stacks_plan` for it (99 tests; see the Stacks track section of `README.md`). The Stack is synthesised from `main.tf` at run time (`TestCase.StackTarball` in `internal/testcase`): the `provider "aws"` block and version pins are removed, the region is kept.
+- Stacks evaluate policies at plan only: no Init/Apply stage, no override. Tests that need the Apply stage have no `stacks_plan`.
+- Stacks policy sets are VCS-backed exactly like the workspace ones (`tests/<ID>` of `--vcs-repo`/`--vcs-branch`, `--oauth-token-id`), attached to the Stack; names `regtest-<ID>` (Stack) and `regtest-polset-stack-<ID>` (policy set).
+- Adding `stacks_plan` to a test requires `tests/<ID>/main.tf` with a literal `provider "aws" { region = "..." }` block.
 
 ## Prerequisites
 

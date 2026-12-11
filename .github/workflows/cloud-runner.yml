@@ -15,6 +15,11 @@ on:
         description: "Optional test ID or comma-separated test IDs. Leave blank to run the full suite."
         required: false
         type: string
+      stacks:
+        description: "Run the Stacks track (tests with expect.stacks_plan) instead of the workspace track."
+        required: false
+        default: false
+        type: boolean
       no_cleanup:
         description: "Keep workspaces and policy sets after the run."
         required: false
@@ -22,7 +27,7 @@ on:
         type: boolean
 
 run-name: >-
-  cloud-runner [${{ inputs.target }}] ${{
+  cloud-runner${{ inputs.stacks && ' stacks' || '' }} [${{ inputs.target }}] ${{
     inputs.test_id != '' && format('({0})', inputs.test_id) || '(full suite)'
   }}
 
@@ -51,6 +56,9 @@ jobs:
       VCS_BRANCH_VAR: ${{ vars.VCS_BRANCH }}
       TEST_ID_INPUT: ${{ inputs.test_id }}
       NO_CLEANUP: ${{ inputs.no_cleanup }}
+      STACKS: ${{ inputs.stacks }}
+      STACKS_TF_VERSION_VAR: ${{ vars.STACKS_TERRAFORM_VERSION }}           # Optional: Stacks Terraform version (defaults to TERRAFORM_VERSION)
+      STACKS_PROJECT_VAR: ${{ vars.STACKS_PROJECT }}
 
     steps:
       - name: Checkout
@@ -125,6 +133,8 @@ jobs:
           vcs_repo="${VCS_REPO_VAR:-}"
           vcs_branch="${VCS_BRANCH_VAR:-${GITHUB_REF_NAME}}"
           test_id="${TEST_ID_INPUT:-}"
+          stacks_tf_version="${STACKS_TF_VERSION_VAR:-${tf_version}}"
+          stacks_project="${STACKS_PROJECT_VAR:-}"
 
           missing=()
           [ -n "${TFE_TOKEN:-}" ] || missing+=("secrets.TFE_TOKEN")
@@ -148,6 +158,8 @@ jobs:
             echo "vcs_repo=${vcs_repo}"
             echo "vcs_branch=${vcs_branch}"
             echo "test_id=${test_id}"
+            echo "stacks_tf_version=${stacks_tf_version}"
+            echo "stacks_project=${stacks_project}"
           } >> "${GITHUB_OUTPUT}"
 
           echo "Cloud runner configuration:"
@@ -164,6 +176,10 @@ jobs:
             echo "  test_id           : <full suite>"
           fi
           echo "  no_cleanup        : ${NO_CLEANUP}"
+          if [ "${STACKS}" = "true" ]; then
+            echo "  stacks_tf_version : ${stacks_tf_version}"
+            echo "  stacks_project    : ${stacks_project:-<default>}"
+          fi
 
       - name: Build cloud-runner
         run: |
@@ -191,6 +207,13 @@ jobs:
 
           if [ "${NO_CLEANUP}" = "true" ]; then
             args+=(--no-cleanup)
+          fi
+
+          if [ "${STACKS}" = "true" ]; then
+            args+=(--stacks --stacks-tf-version "${{ steps.config.outputs.stacks_tf_version }}")
+            if [ -n "${{ steps.config.outputs.stacks_project }}" ]; then
+              args+=(--stacks-project "${{ steps.config.outputs.stacks_project }}")
+            fi
           fi
 
           ./cloud-runner-bin "${args[@]}"

@@ -35,6 +35,12 @@ const (
 	PolicySetPrefix       = "regtest-polset-"
 	PolicyPrefix          = "regtest-pol-"
 
+	// Stacks track (HCP Terraform Stacks, plan-time policy evaluation only).
+	DefaultStacksProject   = "stacks-regtest"
+	DefaultStacksTFVersion = "1.17.3"        // Stacks policy evaluation needs Terraform 1.17+
+	StackPrefix            = WorkspacePrefix // Stacks are named like workspaces: regtest-<ID>
+	StackPolicySetPrefix   = PolicySetPrefix + "stack-"
+
 	// Local mode binary defaults.
 	DefaultTFPolicyBin = "tfpolicy"
 	DefaultTFPBin      = "tfp"
@@ -44,6 +50,16 @@ const (
 type Config struct {
 	// Cloud selects HCP Terraform mode; false means local execution.
 	Cloud bool
+
+	// Stacks selects the Stacks track: every test with a stacks_plan
+	// expectation is run as an HCP Terraform Stack (implies cloud).
+	Stacks bool
+
+	// StacksProject is the project Stacks are created in.
+	StacksProject string
+
+	// StacksTFVersion is written to .terraform-version of every Stack.
+	StacksTFVersion string
 
 	// SkipTFP skips tfp plan/apply levels in local mode (level-1 only).
 	SkipTFP bool
