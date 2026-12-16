@@ -15,11 +15,19 @@ on:
         description: "Optional test ID or comma-separated test IDs. Leave blank to run the full suite."
         required: false
         type: string
-      stacks:
-        description: "Run the Stacks track (tests with expect.stacks_plan) instead of the workspace track."
-        required: false
-        default: false
-        type: boolean
+      run_on:
+        description: >-
+          Where to run the suite: workspace (HCP Terraform workspaces), stacks (HCP Terraform
+          Stacks, tests with expect.stacks_plan), both (workspace then stacks), or none
+          (no HCP Terraform runs; only the local tfpolicy test level).
+        required: true
+        default: workspace
+        type: choice
+        options:
+          - workspace
+          - stacks
+          - both
+          - none
       no_cleanup:
         description: "Keep workspaces and policy sets after the run."
         required: false
@@ -27,7 +35,7 @@ on:
         type: boolean
 
 run-name: >-
-  cloud-runner${{ inputs.stacks && ' stacks' || '' }} [${{ inputs.target }}] ${{
+  cloud-runner ${{ inputs.run_on }} [${{ inputs.target }}] ${{
     inputs.test_id != '' && format('({0})', inputs.test_id) || '(full suite)'
   }}
 
@@ -56,7 +64,7 @@ jobs:
       VCS_BRANCH_VAR: ${{ vars.VCS_BRANCH }}
       TEST_ID_INPUT: ${{ inputs.test_id }}
       NO_CLEANUP: ${{ inputs.no_cleanup }}
-      STACKS: ${{ inputs.stacks }}
+      RUN_ON: ${{ inputs.run_on }}
       STACKS_TF_VERSION_VAR: ${{ vars.STACKS_TERRAFORM_VERSION }}           # Optional: Stacks Terraform version (defaults to TERRAFORM_VERSION)
       STACKS_PROJECT_VAR: ${{ vars.STACKS_PROJECT }}
 
@@ -176,7 +184,8 @@ jobs:
             echo "  test_id           : <full suite>"
           fi
           echo "  no_cleanup        : ${NO_CLEANUP}"
-          if [ "${STACKS}" = "true" ]; then
+          echo "  run_on            : ${RUN_ON}"
+          if [ "${RUN_ON}" = "stacks" ] || [ "${RUN_ON}" = "both" ]; then
             echo "  stacks_tf_version : ${stacks_tf_version}"
             echo "  stacks_project    : ${stacks_project:-<default>}"
           fi
@@ -190,8 +199,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          args=(
-            --cloud
+          common=()
+          if [ -n "${{ steps.config.outputs.test_id }}" ]; then
+            common+=(--test-id "${{ steps.config.outputs.test_id }}")
+          fi
+
+          cloud=(
             --token "${TFE_TOKEN}"
             --org "${{ steps.config.outputs.org_id }}"
             --oauth-token-id "${{ steps.config.outputs.oauth_token_id }}"
@@ -200,20 +213,32 @@ jobs:
             --vcs-repo "${{ steps.config.outputs.vcs_repo }}"
             --vcs-branch "${{ steps.config.outputs.vcs_branch }}"
           )
-
-          if [ -n "${{ steps.config.outputs.test_id }}" ]; then
-            args+=(--test-id "${{ steps.config.outputs.test_id }}")
-          fi
-
           if [ "${NO_CLEANUP}" = "true" ]; then
-            args+=(--no-cleanup)
+            cloud+=(--no-cleanup)
           fi
 
-          if [ "${STACKS}" = "true" ]; then
-            args+=(--stacks --stacks-tf-version "${{ steps.config.outputs.stacks_tf_version }}")
-            if [ -n "${{ steps.config.outputs.stacks_project }}" ]; then
-              args+=(--stacks-project "${{ steps.config.outputs.stacks_project }}")
-            fi
+          stacks=(--stacks --stacks-tf-version "${{ steps.config.outputs.stacks_tf_version }}")
+          if [ -n "${{ steps.config.outputs.stacks_project }}" ]; then
+            stacks+=(--stacks-project "${{ steps.config.outputs.stacks_project }}")
           fi
 
-          ./cloud-runner-bin "${args[@]}"
+          run_workspace() { echo "::group::Workspace track"; ./cloud-runner-bin --cloud "${cloud[@]}" "${common[@]}"; local rc=$?; echo "::endgroup::"; return $rc; }
+          run_stacks()    { echo "::group::Stacks track";    ./cloud-runner-bin "${stacks[@]}" "${cloud[@]}" "${common[@]}"; local rc=$?; echo "::endgroup::"; return $rc; }
+
+          case "${RUN_ON}" in
+            workspace) run_workspace ;;
+            stacks)    run_stacks ;;
+            both)
+              # Run both tracks even if the first fails; fail the job if either did.
+              ws_rc=0; st_rc=0
+              run_workspace || ws_rc=$?
+              run_stacks    || st_rc=$?
+              echo "Workspace track exit: ${ws_rc}, Stacks track exit: ${st_rc}"
+              [ "${ws_rc}" -eq 0 ] && [ "${st_rc}" -eq 0 ]
+              ;;
+            none)
+              echo "run_on=none: skipping HCP Terraform; running local tfpolicy test level only."
+              ./cloud-runner-bin --skip-tfp "${common[@]}"
+              ;;
+            *) echo "Unknown run_on: ${RUN_ON}" >&2; exit 1 ;;
+          esac
