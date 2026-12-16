@@ -36,6 +36,7 @@ const (
 	PolicyPrefix          = "regtest-pol-"
 
 	// Stacks track (HCP Terraform Stacks, plan-time policy evaluation only).
+	DefaultStacksParallel  = 20 // concurrent Stack test lifecycles
 	DefaultStacksProject   = "stacks-regtest"
 	DefaultStacksTFVersion = "1.17.3"        // Stacks policy evaluation needs Terraform 1.17+
 	StackPrefix            = WorkspacePrefix // Stacks are named like workspaces: regtest-<ID>
@@ -57,6 +58,9 @@ type Config struct {
 
 	// StacksProject is the project Stacks are created in.
 	StacksProject string
+
+	// StacksParallel caps concurrent Stack test lifecycles (--stacks).
+	StacksParallel int
 
 	// StacksTFVersion is written to .terraform-version of every Stack.
 	StacksTFVersion string
@@ -127,6 +131,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Parallel < 1 {
 		errs = append(errs, fmt.Errorf("--parallel must be >= 1, got %d", c.Parallel))
+	}
+	if c.Stacks && c.StacksParallel < 1 {
+		errs = append(errs, fmt.Errorf("--stacks-parallel must be >= 1, got %d", c.StacksParallel))
 	}
 
 	if c.Cloud {

@@ -63,6 +63,7 @@ Flags:
 
   Stacks track only (--stacks):
   --stacks-project     Project the Stacks are created in (default: stacks-regtest)
+  --stacks-parallel    Max concurrent Stack test lifecycles (default: 20)
   --stacks-tf-version  Terraform version of every Stack (default: 1.17.3; Stacks policies need 1.17+)
 
   Local mode only:
@@ -103,6 +104,7 @@ func main() {
 	fs.BoolVar(&cfg.Cloud, "cloud", false, "Run on HCP Terraform staging (default: local)")
 	fs.BoolVar(&cfg.Stacks, "stacks", false, "Stacks track on HCP Terraform (implies --cloud)")
 	fs.StringVar(&cfg.StacksProject, "stacks-project", config.DefaultStacksProject, "Project for Stacks (--stacks)")
+	fs.IntVar(&cfg.StacksParallel, "stacks-parallel", config.DefaultStacksParallel, "Max concurrent Stack test lifecycles (--stacks)")
 	fs.StringVar(&cfg.StacksTFVersion, "stacks-tf-version", config.DefaultStacksTFVersion, "Terraform version of every Stack (--stacks)")
 	fs.BoolVar(&cfg.SkipTFP, "skip-tfp", false, "Local mode: skip tfp plan/apply levels")
 
@@ -768,7 +770,7 @@ func runStacks(cfg *config.Config, idx *index.Index) {
 	if !r.WithStacks(projectID) {
 		fatal("HCP client does not support Stacks")
 	}
-	results := runCloudParallel(ctx, r.RunStacks, cases, max(cfg.PrepParallel, cfg.Parallel), !cfg.Cleanup)
+	results := runCloudParallel(ctx, r.RunStacks, cases, cfg.StacksParallel, !cfg.Cleanup)
 
 	var leaks []string
 	if cfg.Cleanup {
@@ -818,7 +820,7 @@ func printStacksHeader(cfg *config.Config, count int) {
 	fmt.Printf("  TF version : %s\n", cfg.StacksTFVersion)
 	fmt.Printf("  Cleanup    : %v\n", cfg.Cleanup)
 	fmt.Printf("  Run slots  : %d\n", cfg.Parallel)
-	fmt.Printf("  Prep pool  : %d\n", max(cfg.PrepParallel, cfg.Parallel))
+	fmt.Printf("  Concurrency: %d\n", cfg.StacksParallel)
 	fmt.Printf("  Timeout    : %dm\n", cfg.RunTimeoutMins)
 	fmt.Printf("  Test cases : %d\n", count)
 	fmt.Println("══════════════════════════════════════════════════════════════════")

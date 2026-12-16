@@ -21,21 +21,36 @@ import (
 
 // Client wraps the go-tfe client with helpers scoped to cloud-runner.
 type Client struct {
-	tfe *tfe.Client
-	cfg *config.Config
+	tfe  *tfe.Client
+	http *http.Client // retrying client shared by go-tfe and raw API calls
+	cfg  *config.Config
 }
 
-// New creates a configured TFE client.
+// New creates a configured TFE client with its own HTTP connection pool.
+// Every request, through go-tfe or raw, goes through retryTransport, so
+// rate limiting (429) and transient server/network errors are retried with
+// backoff instead of failing the caller. Call New once per test case so test
+// cases do not share connections or retry state.
 func New(cfg *config.Config) (*Client, error) {
+	httpClient := newRetryHTTPClient()
 	tfeConfig := &tfe.Config{
-		Address: fmt.Sprintf("https://%s", cfg.Host),
-		Token:   cfg.Token,
+		Address:           fmt.Sprintf("https://%s", cfg.Host),
+		Token:             cfg.Token,
+		HTTPClient:        httpClient,
+		RetryServerErrors: true,
 	}
-	c, err := tfe.NewClient(tfeConfig)
+	var c *tfe.Client
+	var err error
+	for attempt := 1; attempt <= 3; attempt++ { // NewClient makes an API call
+		if c, err = tfe.NewClient(tfeConfig); err == nil {
+			break
+		}
+		time.Sleep(time.Duration(attempt) * 2 * time.Second)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("creating TFE client: %w", err)
 	}
-	return &Client{tfe: c, cfg: cfg}, nil
+	return &Client{tfe: c, http: httpClient, cfg: cfg}, nil
 }
 
 // LookupProjectID returns the ID of the named project inside the org.
@@ -127,7 +142,7 @@ func (c *Client) resolveAlphaTFVersion(ctx context.Context) (string, error) {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
 		req.Header.Set("Content-Type", "application/vnd.api+json")
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := c.http.Do(req)
 		if err != nil {
 			return "", fmt.Errorf("listing terraform versions: %w", err)
 		}
@@ -250,7 +265,7 @@ func (c *Client) createPolicySet(ctx context.Context, name, testID, scope, scope
 	req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
 	req.Header.Set("Content-Type", "application/vnd.api+json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("creating policy set %s: %w", name, err)
 	}
@@ -305,7 +320,7 @@ func (c *Client) findPolicySetByName(ctx context.Context, name string) (string, 
 		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -346,7 +361,7 @@ func (c *Client) WaitPolicySetReady(ctx context.Context, psID string) error {
 		}
 		req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := c.http.Do(req)
 		if err != nil {
 			return err
 		}
@@ -538,7 +553,7 @@ func (c *Client) UploadConfig(ctx context.Context, wsID string, tarball []byte) 
 		return cv.ID, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return cv.ID, fmt.Errorf("uploading config tarball: %w", err)
 	}
@@ -551,10 +566,18 @@ func (c *Client) UploadConfig(ctx context.Context, wsID string, tarball []byte) 
 	// Poll until uploaded.
 	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
-		cv, err = c.tfe.ConfigurationVersions.Read(ctx, cv.ID)
+		read, err := c.tfe.ConfigurationVersions.Read(ctx, cv.ID)
 		if err != nil {
-			return cv.ID, fmt.Errorf("reading configuration version %s: %w", cv.ID, err)
+			// Fallback: a failed status read (rate limit outliving the
+			// transport retries, blip) is retried until the deadline.
+			if ctx.Err() != nil {
+				return cv.ID, ctx.Err()
+			}
+			fmt.Printf("  [RETRY] reading configuration version %s: %v\n", cv.ID, err)
+			time.Sleep(3 * time.Second)
+			continue
 		}
+		cv = read
 		if cv.Status == tfe.ConfigurationUploaded {
 			return cv.ID, nil
 		}
@@ -758,7 +781,17 @@ func (c *Client) waitForRunStatus(
 		}
 		run, err := c.tfe.Runs.Read(ctx, runID)
 		if err != nil {
-			return "", fmt.Errorf("reading run %s: %w", runID, err)
+			// Fallback: keep polling on read errors until the deadline.
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			fmt.Printf("  [RETRY] reading run %s: %v\n", runID, err)
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(5 * time.Second):
+			}
+			continue
 		}
 		status := string(run.Status)
 		if isTerminal(status) {
@@ -863,7 +896,7 @@ func (c *Client) fetchPlanLog(ctx context.Context, planID string) (string, error
 	if plan.LogReadURL == "" {
 		return "", nil
 	}
-	return fetchLogURL(ctx, plan.LogReadURL)
+	return c.fetchLogURL(ctx, plan.LogReadURL)
 }
 
 func (c *Client) fetchApplyLog(ctx context.Context, applyID string) (string, error) {
@@ -874,7 +907,7 @@ func (c *Client) fetchApplyLog(ctx context.Context, applyID string) (string, err
 	if apply.LogReadURL == "" {
 		return "", nil
 	}
-	return fetchLogURL(ctx, apply.LogReadURL)
+	return c.fetchLogURL(ctx, apply.LogReadURL)
 }
 
 func (c *Client) fetchPolicyCheckLogs(ctx context.Context, runID string) string {
@@ -902,7 +935,7 @@ func (c *Client) fetchPolicyCheckLogs(ctx context.Context, runID string) string 
 			return nil, err
 		}
 		req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := c.http.Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -950,12 +983,12 @@ func (c *Client) fetchPolicyCheckLogs(ctx context.Context, runID string) string 
 	return sb.String()
 }
 
-func fetchLogURL(ctx context.Context, url string) (string, error) {
+func (c *Client) fetchLogURL(ctx context.Context, url string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -1075,7 +1108,7 @@ func (c *Client) apiJSON(ctx context.Context, method, path string, body, out any
 		req.Header.Set("Authorization", "Bearer "+c.cfg.Token) // archivist URLs carry their own auth
 	}
 	req.Header.Set("Content-Type", "application/vnd.api+json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1116,7 +1149,7 @@ func (c *Client) putBytes(ctx context.Context, target string, data []byte) error
 		return err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1131,16 +1164,24 @@ func (c *Client) putBytes(ctx context.Context, target string, data []byte) error
 func poll(ctx context.Context, interval, timeout time.Duration, what string, fn func() (bool, error)) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	var lastErr error
 	for {
 		done, err := fn()
-		if err != nil {
+		switch {
+		case err != nil && !isTransient(err):
 			return err
-		}
-		if done {
+		case err != nil:
+			// Rate limited / transient even after transport retries: keep
+			// polling until the timeout instead of failing the test.
+			lastErr = err
+		case done:
 			return nil
 		}
 		select {
 		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("waiting for %s: %w (last error: %v)", what, ctx.Err(), lastErr)
+			}
 			return fmt.Errorf("waiting for %s: %w", what, ctx.Err())
 		case <-time.After(interval):
 		}
