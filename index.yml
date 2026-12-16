@@ -508,7 +508,6 @@ test_cases:
       tfpolicy_test: PASS
       tfp_plan: FAIL
       tfp_apply: N/A
-      stacks_plan: FAIL
 
   - id: module-policy-compliant-version-passes
     description: module_policy passes for compliant module version

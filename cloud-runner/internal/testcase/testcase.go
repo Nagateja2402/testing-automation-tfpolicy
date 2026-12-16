@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 
 	"cloud-runner/internal/index"
@@ -297,73 +298,176 @@ provider "registry.terraform.io/hashicorp/aws" {
 const stackProviderConstraint = ">= 6.65.0, < 7.0.0"
 
 var (
-	regionRe      = regexp.MustCompile(`region\s*=\s*"([^"]+)"`)
-	versionLineRe = regexp.MustCompile(`(?m)^[ \t]*version\s*=\s*"[^"]*"[ \t]*\n`)
-	blankRunRe    = regexp.MustCompile(`\n{3,}`)
+	regionRe       = regexp.MustCompile(`region\s*=\s*"([^"]+)"`)
+	providerVerRe  = regexp.MustCompile(`(?m)^[ \t]*version\s*=\s*"[^"]*"[ \t]*,?[ \t]*\n|version\s*=\s*"[^"]*"\s*,?\s*`)
+	blankRunRe     = regexp.MustCompile(`\n{3,}`)
+	defaultAliasID = "this"
 )
 
-// transformForStack converts a workspace main.tf into a Stack module. It removes the
-// provider "aws" block (returning its region) and the version pins in
-// required_providers.
-func transformForStack(mainTF string) (module, region string, err error) {
-	f, diags := hclwrite.ParseConfig([]byte(mainTF), "main.tf", hcl.InitialPos)
-	if diags.HasErrors() {
-		return "", "", fmt.Errorf("parsing main.tf: %s", diags.Error())
-	}
-	var provider *hclwrite.Block
-	for _, blk := range f.Body().Blocks() {
-		if blk.Type() == "provider" && len(blk.Labels()) == 1 && blk.Labels()[0] == "aws" {
-			provider = blk
-			break
-		}
-	}
-	if provider == nil {
-		return "", "", fmt.Errorf(`main.tf has no provider "aws" block`)
-	}
-	attr := provider.Body().GetAttribute("region")
-	if attr == nil {
-		return "", "", fmt.Errorf(`provider "aws" block has no literal region`)
-	}
-	r := regionRe.FindStringSubmatch(string(attr.BuildTokens(nil).Bytes()))
-	if r == nil {
-		return "", "", fmt.Errorf(`provider "aws" block has no literal region`)
-	}
-	f.Body().RemoveBlock(provider)
-	out := versionLineRe.ReplaceAllString(string(f.Bytes()), "")
-	out = blankRunRe.ReplaceAllString(out, "\n\n")
-	return out, r[1], nil
+// stackProvider is one provider "aws" block of the workspace main.tf, moved
+// into the Stack configuration.
+type stackProvider struct {
+	Alias string // "" for the default provider
+	Body  string // provider body without alias, e.g. region and default_tags
 }
 
-func stackProvidersFile(region string) string {
-	return fmt.Sprintf(`required_providers {
+// name is the Stack provider name: provider "aws" "<name>".
+func (p stackProvider) name() string {
+	if p.Alias == "" {
+		return defaultAliasID
+	}
+	return p.Alias
+}
+
+// transformForStack converts a workspace main.tf into a Stack module.
+//   - Every provider "aws" block (default and aliased) is removed and
+//     returned, so the Stack configures them and passes them to the module.
+//   - In terraform.required_providers, version pins are dropped (the Stack
+//     pins the provider) and configuration_aliases is declared for aliases.
+//     Module version pins are left untouched.
+//
+// The default provider must set a literal region.
+func transformForStack(mainTF string) (module string, providers []stackProvider, err error) {
+	f, diags := hclwrite.ParseConfig([]byte(mainTF), "main.tf", hcl.InitialPos)
+	if diags.HasErrors() {
+		return "", nil, fmt.Errorf("parsing main.tf: %s", diags.Error())
+	}
+	body := f.Body()
+
+	var hasDefault bool
+	for _, blk := range body.Blocks() {
+		if blk.Type() != "provider" || len(blk.Labels()) != 1 || blk.Labels()[0] != "aws" {
+			continue
+		}
+		alias := ""
+		if a := blk.Body().GetAttribute("alias"); a != nil {
+			alias = strings.Trim(strings.TrimSpace(string(a.Expr().BuildTokens(nil).Bytes())), `"`)
+			blk.Body().RemoveAttribute("alias")
+		} else {
+			attr := blk.Body().GetAttribute("region")
+			if attr == nil || regionRe.FindStringSubmatch(string(attr.BuildTokens(nil).Bytes())) == nil {
+				return "", nil, fmt.Errorf(`provider "aws" block has no literal region`)
+			}
+			hasDefault = true
+		}
+		providers = append(providers, stackProvider{
+			Alias: alias,
+			Body:  strings.TrimSpace(string(blk.Body().BuildTokens(nil).Bytes())),
+		})
+		body.RemoveBlock(blk)
+	}
+	if !hasDefault {
+		return "", nil, fmt.Errorf(`main.tf has no provider "aws" block`)
+	}
+
+	var aliases []string
+	for _, p := range providers {
+		if p.Alias != "" {
+			aliases = append(aliases, "aws."+p.Alias)
+		}
+	}
+	rewriteRequiredProviders(body, aliases)
+
+	out := blankRunRe.ReplaceAllString(string(f.Bytes()), "\n\n")
+	return out, providers, nil
+}
+
+// rewriteRequiredProviders drops version pins inside
+// terraform { required_providers { ... } } and sets aws's
+// configuration_aliases when the module uses aliased aws providers.
+func rewriteRequiredProviders(body *hclwrite.Body, aliases []string) {
+	awsSet := false
+	for _, tf := range body.Blocks() {
+		if tf.Type() != "terraform" {
+			continue
+		}
+		for _, rp := range tf.Body().Blocks() {
+			if rp.Type() != "required_providers" {
+				continue
+			}
+			for name, attr := range rp.Body().Attributes() {
+				if name == "aws" && len(aliases) > 0 {
+					rp.Body().SetAttributeRaw(name, awsRequirementTokens(aliases))
+					awsSet = true
+					continue
+				}
+				src := string(attr.Expr().BuildTokens(nil).Bytes())
+				stripped := providerVerRe.ReplaceAllString(src, "")
+				if stripped != src {
+					rp.Body().SetAttributeRaw(name, hclwrite.Tokens{{Type: hclsyntax.TokenIdent, Bytes: []byte(strings.TrimSpace(stripped))}})
+				}
+				if name == "aws" {
+					awsSet = true
+				}
+			}
+		}
+	}
+	if !awsSet && len(aliases) > 0 {
+		tf := body.AppendNewBlock("terraform", nil)
+		rp := tf.Body().AppendNewBlock("required_providers", nil)
+		rp.Body().SetAttributeRaw("aws", awsRequirementTokens(aliases))
+	}
+}
+
+func awsRequirementTokens(aliases []string) hclwrite.Tokens {
+	expr := fmt.Sprintf("{\n      source                = \"hashicorp/aws\"\n      configuration_aliases = [%s]\n    }", strings.Join(aliases, ", "))
+	return hclwrite.Tokens{{Type: hclsyntax.TokenIdent, Bytes: []byte(expr)}}
+}
+
+// placeholderAttrs are added to every Stack provider config unless the test
+// sets them itself: policies are evaluated on the plan, nothing is created.
+var placeholderAttrs = []struct{ name, value string }{
+	{"access_key", `"placeholder"`},
+	{"secret_key", `"placeholder"`},
+	{"skip_credentials_validation", "true"},
+	{"skip_requesting_account_id", "true"},
+	{"skip_metadata_api_check", "true"},
+}
+
+var attrNameRe = regexp.MustCompile(`(?m)^\s*([a-z_]+)\s*=`)
+
+func stackProvidersFile(providers []stackProvider) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, `required_providers {
   aws = {
     source  = "hashicorp/aws"
     version = %q
   }
 }
-
-# Placeholder credentials: policies are evaluated on the plan, nothing is created.
-provider "aws" "this" {
-  config {
-    region                      = %q
-    access_key                  = "placeholder"
-    secret_key                  = "placeholder"
-    skip_credentials_validation = true
-    skip_requesting_account_id  = true
-    skip_metadata_api_check     = true
-  }
+`, stackProviderConstraint)
+	for _, p := range providers {
+		set := map[string]bool{}
+		for _, m := range attrNameRe.FindAllStringSubmatch(p.Body, -1) {
+			set[m[1]] = true
+		}
+		fmt.Fprintf(&sb, "\n# Placeholder credentials: policies are evaluated on the plan, nothing is created.\n")
+		fmt.Fprintf(&sb, "provider \"aws\" %q {\n  config {\n", p.name())
+		for _, line := range strings.Split(p.Body, "\n") {
+			fmt.Fprintf(&sb, "    %s\n", strings.TrimSpace(line))
+		}
+		for _, a := range placeholderAttrs {
+			if !set[a.name] {
+				fmt.Fprintf(&sb, "    %s = %s\n", a.name, a.value)
+			}
+		}
+		sb.WriteString("  }\n}\n")
+	}
+	return string(hclwrite.Format([]byte(sb.String())))
 }
-`, stackProviderConstraint, region)
-}
 
-const stackComponentsFile = `component "main" {
-  source = "./module"
-
-  providers = {
-    aws = provider.aws.this
-  }
+func stackComponentsFile(providers []stackProvider) string {
+	var sb strings.Builder
+	sb.WriteString("component \"main\" {\n  source = \"./module\"\n\n  providers = {\n")
+	for _, p := range providers {
+		key := "aws"
+		if p.Alias != "" {
+			key = "aws." + p.Alias
+		}
+		fmt.Fprintf(&sb, "    %s = provider.aws.%s\n", key, p.name())
+	}
+	sb.WriteString("  }\n}\n")
+	return string(hclwrite.Format([]byte(sb.String())))
 }
-`
 
 const stackDeploymentsFile = `deployment "default" {
   inputs = {}
@@ -377,13 +481,13 @@ func stackFiles(dir, tfVersion string) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	module, region, err := transformForStack(string(src))
+	module, providers, err := transformForStack(string(src))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", dir, err)
 	}
 	files := map[string][]byte{
-		"providers.tfcomponent.hcl":  []byte(stackProvidersFile(region)),
-		"components.tfcomponent.hcl": []byte(stackComponentsFile),
+		"providers.tfcomponent.hcl":  []byte(stackProvidersFile(providers)),
+		"components.tfcomponent.hcl": []byte(stackComponentsFile(providers)),
 		"deployments.tfdeploy.hcl":   []byte(stackDeploymentsFile),
 		".terraform-version":         []byte(tfVersion + "\n"),
 		".terraform.lock.hcl":        []byte(stackLockFile),
