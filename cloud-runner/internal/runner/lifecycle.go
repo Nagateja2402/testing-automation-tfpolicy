@@ -25,6 +25,10 @@ func (r *Runner) writeLog(testID, suffix, content string) {
 
 // Run executes the full lifecycle for a single test case and returns its result.
 func (r *Runner) Run(ctx context.Context, tc testcase.TestCase) *TestResult {
+	return r.forCase().run(ctx, tc)
+}
+
+func (r *Runner) run(ctx context.Context, tc testcase.TestCase) *TestResult {
 	start := time.Now()
 	result := &TestResult{
 		TestID: tc.ID,
@@ -200,6 +204,10 @@ func classifyStackEvaluation(ev *hcptf.StackEvaluation) string {
 // test's policies attached to the Stack and compares the plan-stage policy
 // verdict with the stacks_plan expectation. Nothing is applied.
 func (r *Runner) RunStacks(ctx context.Context, tc testcase.TestCase) *TestResult {
+	return r.forCase().runStacks(ctx, tc)
+}
+
+func (r *Runner) runStacks(ctx context.Context, tc testcase.TestCase) *TestResult {
 	start := time.Now()
 	result := &TestResult{
 		TestID: tc.ID,

@@ -5,6 +5,7 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -75,11 +76,36 @@ type Runner struct {
 	// runSlots caps concurrent HCP runs (test + destroy runs share it). All
 	// other lifecycle steps run outside the slot so they never idle a run slot.
 	runSlots chan struct{}
+	// newClient, when set, builds a fresh HCP client for every test case so
+	// cases do not share HTTP connections or retry/backoff state.
+	newClient func() (*hcptf.Client, error)
 }
 
 // New creates a Runner. resultsDir is where per-test log files are written.
 func New(client *hcptf.Client, cfg *config.Config, projectID string, resultsDir string) *Runner {
-	return newRunner(client, cfg, projectID, resultsDir)
+	r := newRunner(client, cfg, projectID, resultsDir)
+	r.newClient = func() (*hcptf.Client, error) { return hcptf.New(cfg) }
+	return r
+}
+
+// forCase returns a shallow copy of r bound to a fresh HCP client for one test
+// case. Run slots, config and project IDs stay shared. If no factory is set
+// (tests) or the client cannot be built, r itself is used as the fallback.
+func (r *Runner) forCase() *Runner {
+	if r.newClient == nil {
+		return r
+	}
+	c, err := r.newClient()
+	if err != nil {
+		fmt.Printf("  [WARN] per-case HCP client: %v — falling back to shared client\n", err)
+		return r
+	}
+	cr := *r
+	cr.client = c
+	if r.stacks != nil {
+		cr.stacks = c
+	}
+	return &cr
 }
 
 func newRunner(client cloudClient, cfg *config.Config, projectID string, resultsDir string) *Runner {

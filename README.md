@@ -117,7 +117,7 @@ cd cloud-runner && go build -o cloud-runner . && cd ..
 ./cloud-runner/cloud-runner --purge                        # also deletes regtest-* Stacks
 ```
 
-`--stacks` implies `--cloud` (same `--token`, `--org`, `--host`). Extra flags: `--stacks-project` (default `stacks-regtest`, must exist and have Stacks enabled in the org) and `--stacks-tf-version` (default `1.17.3`). Per-policy results are saved to `results/<ID>.stack_policy.log`. No AWS credentials are needed: the Stacks use placeholder credentials and nothing is applied.
+`--stacks` implies `--cloud` (same `--token`, `--org`, `--host`). Extra flags: `--stacks-parallel` (default `20`, concurrent Stack tests), `--stacks-project` (default `stacks-regtest`, must exist and have Stacks enabled in the org) and `--stacks-tf-version` (default `1.17.3`). Per-policy results are saved to `results/<ID>.stack_policy.log`. No AWS credentials are needed: the Stacks use placeholder credentials and nothing is applied.
 
 ### Environment variables
 

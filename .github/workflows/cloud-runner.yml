@@ -28,6 +28,11 @@ on:
           - stacks
           - both
           - none
+      stacks_parallel:
+        description: "Max concurrent Stack test lifecycles (Stacks track only)."
+        required: false
+        default: "20"
+        type: string
       no_cleanup:
         description: "Keep workspaces and policy sets after the run."
         required: false
@@ -65,6 +70,7 @@ jobs:
       TEST_ID_INPUT: ${{ inputs.test_id }}
       NO_CLEANUP: ${{ inputs.no_cleanup }}
       RUN_ON: ${{ inputs.run_on }}
+      STACKS_PARALLEL: ${{ inputs.stacks_parallel || '20' }}
       STACKS_TF_VERSION_VAR: ${{ vars.STACKS_TERRAFORM_VERSION }}           # Optional: Stacks Terraform version (defaults to TERRAFORM_VERSION)
       STACKS_PROJECT_VAR: ${{ vars.STACKS_PROJECT }}
 
@@ -185,7 +191,11 @@ jobs:
           fi
           echo "  no_cleanup        : ${NO_CLEANUP}"
           echo "  run_on            : ${RUN_ON}"
+          case "${STACKS_PARALLEL}" in
+            ''|*[!0-9]*|0) echo "stacks_parallel must be a positive integer, got '${STACKS_PARALLEL}'" >&2; exit 1 ;;
+          esac
           if [ "${RUN_ON}" = "stacks" ] || [ "${RUN_ON}" = "both" ]; then
+            echo "  stacks_parallel   : ${STACKS_PARALLEL}"
             echo "  stacks_tf_version : ${stacks_tf_version}"
             echo "  stacks_project    : ${stacks_project:-<default>}"
           fi
@@ -217,7 +227,7 @@ jobs:
             cloud+=(--no-cleanup)
           fi
 
-          stacks=(--stacks --stacks-tf-version "${{ steps.config.outputs.stacks_tf_version }}")
+          stacks=(--stacks --stacks-parallel "${STACKS_PARALLEL}" --stacks-tf-version "${{ steps.config.outputs.stacks_tf_version }}")
           if [ -n "${{ steps.config.outputs.stacks_project }}" ]; then
             stacks+=(--stacks-project "${{ steps.config.outputs.stacks_project }}")
           fi
